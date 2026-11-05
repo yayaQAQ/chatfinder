@@ -406,9 +406,13 @@ fn build_title(cwd: Option<&str>, first_user: Option<&str>) -> String {
 /// actually typed. Both wrap it in bare `<tag>...</tag>` markup, which real
 /// prose essentially never starts a message with, so that's the signal used
 /// to tell it apart from an actual human turn.
+///
+/// Exception: Claude Code wraps text the human *pasted* in
+/// `<pasted_content id="…">…</pasted_content id="…">`, so a turn that begins
+/// with a paste is still real human input.
 fn is_synthetic_local_wrapper(text: &str) -> bool {
     let t = text.trim();
-    t.starts_with('<') && t.contains("</")
+    t.starts_with('<') && t.contains("</") && !t.starts_with("<pasted_content")
 }
 
 // ─── Claude Code (~/.claude/projects/**/<session>.jsonl) ─────────────────────
@@ -733,13 +737,18 @@ mod meta_sender_tests {
             r#"{{"type":"user","timestamp":"2026-01-01T00:00:04Z","uuid":"u4","message":{{"content":"这个probe_failed什么意思？"}}}}"#
         )
         .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","timestamp":"2026-01-01T00:00:05Z","uuid":"u5","message":{{"content":"<pasted_content id=\"052e\">\nerror log\n</pasted_content id=\"052e\">\n\n看下这个报错"}}}}"#
+        )
+        .unwrap();
         drop(f);
 
         let conv = parse_claude_code_session(&path).expect("should parse");
         let senders: Vec<&str> = conv.messages.iter().map(|m| m.sender.as_str()).collect();
         assert_eq!(
             senders,
-            vec!["human", "assistant", "meta", "meta", "human"],
+            vec!["human", "assistant", "meta", "meta", "human", "human"],
             "CLI-injected wrapper turns must be tagged meta, real prose stays human"
         );
 

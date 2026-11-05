@@ -532,6 +532,9 @@ fn content_hash(conv: &NormalizedConversation) -> String {
         // seen as changed on the next scan and get backfilled, instead of
         // being skipped as unchanged forever.
         hasher.update(m.model.as_deref().unwrap_or("").as_bytes());
+        // Likewise for sender: lets a classification fix (e.g. pasted-content
+        // turns once mis-tagged "meta") reach already-imported sessions.
+        hasher.update(m.sender.as_bytes());
     }
     format!("{:x}", hasher.finalize())
 }

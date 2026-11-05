@@ -371,5 +371,6 @@ export const en: typeof zh = {
     copied: "Copied",
     copy: "Copy",
     emptyMessage: "_(empty message)_",
+    pastedContent: "Pasted content",
   },
 };

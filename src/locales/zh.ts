@@ -372,5 +372,6 @@ export const zh = {
     copied: "已复制",
     copy: "复制",
     emptyMessage: "_(空消息)_",
+    pastedContent: "粘贴的内容",
   },
 };

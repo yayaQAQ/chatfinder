@@ -1,15 +1,16 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import type { PluggableList } from "unified";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
-import { Check, Copy, User, Bot, X, ZoomIn, Terminal } from "lucide-react";
+import { Check, ClipboardPaste, Copy, User, Bot, X, ZoomIn, Terminal } from "lucide-react";
 import type { MessageRow } from "../lib/api";
 import { markdownUrlTransform } from "../lib/markdown";
 import { rehypeHighlightQuery } from "../lib/highlightPlugin";
 import { useI18n, formatDateTime } from "../lib/i18n";
 import { modelLabel } from "../lib/models";
+import { useNearViewport } from "../lib/nearViewport";
 
 function ImageLightbox({ src, onClose }: { src: string; onClose: () => void }) {
   useEffect(() => {
@@ -170,6 +171,106 @@ function getMarkdownComponents(onImageClick: (src: string) => void) {
   };
 }
 
+// Claude Code wraps text the user pasted as
+// <pasted_content id="x">…</pasted_content id="x">. Left inline, markdown
+// parses that as a raw HTML block and react-markdown drops it — along with
+// the whole paste — so pastes are split out and rendered on their own.
+const PASTED_RE = /<pasted_content(?: id="([^"]*)")?>\n?([\s\S]*?)\n?<\/pasted_content(?: id="\1")?>/g;
+
+function splitPasted(text: string): { pasted: boolean; text: string }[] {
+  const out: { pasted: boolean; text: string }[] = [];
+  let last = 0;
+  for (const m of text.matchAll(PASTED_RE)) {
+    const before = text.slice(last, m.index);
+    if (before.trim()) out.push({ pasted: false, text: before });
+    out.push({ pasted: true, text: m[2] });
+    last = m.index + m[0].length;
+  }
+  const rest = text.slice(last);
+  if (rest.trim() || out.length === 0) out.push({ pasted: false, text: rest });
+  return out;
+}
+
+// Plain-text counterpart of rehypeHighlightQuery for pasted blocks, which
+// aren't run through the markdown pipeline.
+function highlightPlain(text: string, query?: string): ReactNode {
+  const needle = query?.trim().toLowerCase();
+  if (!needle) return text;
+  const lower = text.toLowerCase();
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (let i = lower.indexOf(needle); i !== -1; i = lower.indexOf(needle, cursor)) {
+    if (i > cursor) parts.push(text.slice(cursor, i));
+    parts.push(
+      <mark key={i} className="rounded bg-amber-200 px-0.5 not-italic text-stone-900">
+        {text.slice(i, i + needle.length)}
+      </mark>,
+    );
+    cursor = i + needle.length;
+  }
+  parts.push(text.slice(cursor));
+  return parts;
+}
+
+function PastedBlock({ text, highlightQuery }: { text: string; highlightQuery?: string }) {
+  const { t } = useI18n();
+  return (
+    <div className="my-2 overflow-hidden rounded-xl border border-stone-200 bg-white/70 not-italic">
+      <div className="flex items-center gap-1.5 border-b border-stone-200 bg-stone-50 px-3 py-1 text-[11px] font-medium text-stone-500">
+        <ClipboardPaste size={11} />
+        <span>{t("messageBubble.pastedContent")}</span>
+      </div>
+      <div className="max-h-96 overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[0.8rem] leading-relaxed text-stone-700">
+        {highlightPlain(text, highlightQuery)}
+      </div>
+    </div>
+  );
+}
+
+// Inline base64 images can be megabytes of text — never dump that into the
+// lightweight placeholder.
+const DATA_IMAGE_RE = /!\[[^\]]*\]\(<?data:[^)>]*>?\)/g;
+
+function MessageBody({
+  text,
+  rendered,
+  rehypePlugins,
+  components,
+  highlightQuery,
+}: {
+  text: string;
+  /** False = cheap plain-text placeholder; the markdown pipeline is the
+   * expensive part, so it only runs once the bubble nears the viewport. */
+  rendered: boolean;
+  rehypePlugins: PluggableList;
+  components: ReturnType<typeof getMarkdownComponents>;
+  highlightQuery?: string;
+}) {
+  const segments = useMemo(() => (rendered ? splitPasted(text) : []), [text, rendered]);
+  if (!rendered) {
+    return <div className="whitespace-pre-wrap break-words">{text.replace(DATA_IMAGE_RE, "[image]")}</div>;
+  }
+  return (
+    <>
+      {segments.map((seg, i) =>
+        seg.pasted ? (
+          <PastedBlock key={i} text={seg.text} highlightQuery={highlightQuery} />
+        ) : (
+          <ReactMarkdown
+            key={i}
+            remarkPlugins={[remarkGfm]}
+            rehypePlugins={rehypePlugins}
+            components={components}
+            urlTransform={markdownUrlTransform}
+          >
+            {seg.text}
+          </ReactMarkdown>
+        ),
+      )}
+    </>
+  );
+}
+
 function MessageBubbleImpl({
   message,
   platform,
@@ -195,6 +296,12 @@ function MessageBubbleImpl({
     }
   })();
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  // Markdown-rendering every bubble of a thousand-message session up front is
+  // what made opening one slow; defer it until each scrolls near view. Search
+  // hits / jump targets render immediately so their layout is final before
+  // scrollIntoView measures it.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const rendered = useNearViewport(rootRef, highlighted || !!highlightQuery);
   // Stable reference so ReactMarkdown doesn't treat these as new component
   // types on every re-render — that would remount the DOM and clear any
   // active text selection (e.g. right after setSelection() in the parent).
@@ -218,20 +325,20 @@ function MessageBubbleImpl({
   if (message.sender === "meta") {
     return (
       <div
+        ref={rootRef}
         data-message-id={message.id}
         className={`flex justify-center transition-colors duration-700 ${highlighted ? "rounded-2xl bg-amber-50 py-1" : ""}`}
       >
         <div className="flex max-w-[85%] items-start gap-2 rounded-xl bg-stone-100/80 px-3 py-2 text-xs text-stone-500 ring-1 ring-stone-200">
           <Terminal size={12} className="mt-0.5 shrink-0 text-stone-400" />
           <div className="message-content min-w-0 flex-1 whitespace-pre-wrap break-words font-mono">
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
+            <MessageBody
+              text={message.text || t("messageBubble.emptyMessage")}
+              rendered={rendered}
               rehypePlugins={rehypePlugins}
               components={markdownComponents}
-              urlTransform={markdownUrlTransform}
-            >
-              {message.text || t("messageBubble.emptyMessage")}
-            </ReactMarkdown>
+              highlightQuery={highlightQuery}
+            />
           </div>
         </div>
       </div>
@@ -251,6 +358,8 @@ function MessageBubbleImpl({
             ? "bg-gradient-to-br from-orange-400 to-rose-500 text-white"
             : platform === "deepseek"
             ? "bg-gradient-to-br from-blue-500 to-indigo-600 text-white"
+            : platform === "pi"
+            ? "bg-gradient-to-br from-violet-400 to-purple-600 text-white"
             // GPT-family (chatgpt, codex) — OpenAI's teal/cyan brand color
             : "bg-gradient-to-br from-cyan-400 to-teal-600 text-white"
         }`}
@@ -272,14 +381,13 @@ function MessageBubbleImpl({
               <span>{kindHeader.label}</span>
             </div>
           )}
-          <ReactMarkdown
-            remarkPlugins={[remarkGfm]}
+          <MessageBody
+            text={message.text || t("messageBubble.emptyMessage")}
+            rendered={rendered}
             rehypePlugins={rehypePlugins}
             components={markdownComponents}
-            urlTransform={markdownUrlTransform}
-          >
-            {message.text || t("messageBubble.emptyMessage")}
-          </ReactMarkdown>
+            highlightQuery={highlightQuery}
+          />
         </div>
         {(message.created_at || message.model) && (
           <div className={`mt-1.5 flex items-center gap-1.5 text-[11px] text-stone-400 ${isHuman ? "justify-end" : ""}`}>
