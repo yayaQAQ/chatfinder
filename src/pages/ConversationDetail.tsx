@@ -336,12 +336,14 @@ export function ConversationDetail({ onDataChanged }: { onDataChanged?: () => vo
   const platformColor =
     conv.platform === "claude"
       ? "from-orange-400 to-rose-500"
-      : conv.platform === "deepseek"
+      : conv.platform === "deepseek" || conv.platform === "deepseek-harness"
       ? "from-blue-500 to-indigo-600"
       : conv.platform === "claude-code"
       ? "from-amber-400 to-orange-600"
       : conv.platform === "codex"
       ? "from-sky-400 to-indigo-500"
+      : conv.platform === "pi"
+      ? "from-violet-400 to-purple-600"
       : "from-emerald-400 to-teal-600";
 
   return (

@@ -1,5 +1,5 @@
 // Proactively discover conversation histories written by local coding agents
-// (Claude Code, Codex CLI) and import them into the same conversation store the
+// (Claude Code, Codex CLI, Pi Desktop, DeepSeek Harness) and import them into the same conversation store the
 // ZIP importer feeds. Reading is on-demand: nothing is imported until the user
 // confirms in the UI. We only pull natural-language user/assistant turns —
 // tool calls, thinking blocks, and instruction wrappers are skipped so the
@@ -7,7 +7,7 @@
 
 use crate::import::{persist_conversations, ProgressFn};
 use crate::models::{ImportSummary, NormalizedConversation, NormalizedMessage};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// macOS build — blocked by the App Sandbox with no persisted grant).
 #[derive(Debug, Serialize, Clone)]
 pub struct AgentSource {
-    pub tool: String,          // stable id, e.g. "claude-code" | "codex"
+    pub tool: String,          // stable id, e.g. "claude-code" | "codex" | "pi" | "deepseek-harness"
     pub label: String,         // human label, e.g. "Claude Code"
     pub dir: String,           // absolute directory that was scanned (empty if unresolvable)
     pub session_count: usize,  // number of parseable session files
@@ -34,6 +34,8 @@ struct ToolDef {
     tool: &'static str,
     label: &'static str,
     dir: fn() -> Option<PathBuf>,
+    /// File-name suffix that marks a session transcript under `dir`.
+    file_suffix: &'static str,
     parse: fn(&Path) -> Option<NormalizedConversation>,
 }
 
@@ -43,6 +45,14 @@ fn claude_code_dir() -> Option<PathBuf> {
 
 fn codex_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".codex").join("sessions"))
+}
+
+fn pi_desktop_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".pi-desktop").join("sessions"))
+}
+
+fn deepseek_harness_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".dsh").join("sessions"))
 }
 
 /// `overrides` lets the caller (frontend, via a manual folder picker) point a
@@ -65,19 +75,35 @@ fn tool_defs() -> Vec<ToolDef> {
             tool: "claude-code",
             label: "Claude Code",
             dir: claude_code_dir,
+            file_suffix: ".jsonl",
             parse: parse_claude_code_session,
         },
         ToolDef {
             tool: "codex",
             label: "Codex",
             dir: codex_dir,
+            file_suffix: ".jsonl",
             parse: parse_codex_session,
+        },
+        ToolDef {
+            tool: "pi",
+            label: "Pi Desktop",
+            dir: pi_desktop_dir,
+            file_suffix: ".jsonl",
+            parse: parse_pi_session,
+        },
+        ToolDef {
+            tool: "deepseek-harness",
+            label: "DeepSeek Harness",
+            dir: deepseek_harness_dir,
+            file_suffix: ".jsonl.zstd",
+            parse: parse_deepseek_harness_session,
         },
     ]
 }
 
-/// Recursively collect every `.jsonl` file beneath `root`.
-fn collect_jsonl_files(root: &Path, out: &mut Vec<PathBuf>) {
+/// Recursively collect every file beneath `root` whose name ends in `suffix`.
+fn collect_session_files(root: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
         Err(_) => return,
@@ -85,8 +111,8 @@ fn collect_jsonl_files(root: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_jsonl_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            collect_session_files(&path, suffix, out);
+        } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(suffix)) {
             out.push(path);
         }
     }
@@ -106,7 +132,7 @@ pub fn scan_agent_sources(overrides: &HashMap<String, String>) -> Vec<AgentSourc
         let mut message_count = 0usize;
         if accessible {
             let mut files = Vec::new();
-            collect_jsonl_files(dir.as_deref().unwrap(), &mut files);
+            collect_session_files(dir.as_deref().unwrap(), def.file_suffix, &mut files);
             for path in &files {
                 if let Some(conv) = (def.parse)(path) {
                     if conv.messages.is_empty() {
@@ -159,7 +185,7 @@ pub fn import_agent_sessions(
             continue;
         }
         let mut files = Vec::new();
-        collect_jsonl_files(&dir, &mut files);
+        collect_session_files(&dir, def.file_suffix, &mut files);
         let before = conversations.len();
         for path in &files {
             if let Some(conv) = (def.parse)(path) {
@@ -660,6 +686,556 @@ fn parse_codex_session(path: &Path) -> Option<NormalizedConversation> {
         updated_at,
         messages,
     })
+}
+
+// ─── Pi Desktop (~/.pi-desktop/sessions/<session>.jsonl) ─────────────────────
+
+/// What Pi keeps about a session outside its transcript. The JSONL only holds
+/// the messages; the title and the project directory live in `pi.sqlite`
+/// beside the `sessions/` folder.
+struct PiSessionMeta {
+    title: Option<String>,
+    cwd: Option<String>,
+    deleted: bool,
+}
+
+/// Best-effort lookup in `<sessions>/../pi.sqlite`. Opened read-only — Pi is
+/// usually running and owns the database. Any failure (no database, a picked
+/// folder whose parent the sandbox can't read, a schema change in a newer Pi)
+/// just means the session is imported without a stored title or directory.
+fn pi_session_meta(sessions_dir: &Path, session_id: &str) -> Option<PiSessionMeta> {
+    let db_path = sessions_dir.parent()?.join("pi.sqlite");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+    conn.query_row(
+        "SELECT s.title, s.title_source, p.path, s.deleted_at
+         FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
+         WHERE s.id = ?1",
+        [session_id],
+        |r| {
+            let title: Option<String> = r.get(0)?;
+            let title_source: Option<String> = r.get(1)?;
+            let deleted_at: Option<i64> = r.get(3)?;
+            Ok(PiSessionMeta {
+                // A "default" title is the placeholder Pi gives every new task
+                // (新建任务), not something describing this session.
+                title: title
+                    .filter(|t| !t.trim().is_empty())
+                    .filter(|_| title_source.as_deref() != Some("default")),
+                cwd: r.get::<_, Option<String>>(2)?.filter(|p| !p.is_empty()),
+                deleted: deleted_at.is_some(),
+            })
+        },
+    )
+    .ok()
+}
+
+/// Pi names a tool's target `path` and sends Edit as a line-anchored patch in
+/// `ops`; reshape its call into the Claude Code `tool_use` form so it renders
+/// through the same `format_tool_use`.
+fn pi_tool_as_tool_use(block: &Value) -> Value {
+    let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+    let mut input = match block.get("args") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if matches!(name, "Read" | "Write" | "Edit") {
+        if let Some(p) = input.get("path").cloned() {
+            input.entry("file_path").or_insert(p);
+        }
+    }
+    if name == "Edit" {
+        if let Some(o) = input.get("ops").cloned() {
+            input.entry("new_string").or_insert(o);
+        }
+    }
+    serde_json::json!({ "name": name, "input": input })
+}
+
+fn pi_tool_result_text(block: &Value) -> String {
+    let parts = block
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    parts.join("\n")
+}
+
+fn parse_pi_session(path: &Path) -> Option<NormalizedConversation> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+
+    let mut session_id = path.file_stem()?.to_str()?.to_string();
+    let mut messages: Vec<NormalizedMessage> = Vec::new();
+    let mut created_at: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+
+    for line in reader.lines().map_while(Result::ok) {
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let ts = value.get("createdAt").and_then(Value::as_str).map(String::from);
+
+        if ty == "session" {
+            if let Some(id) = value.get("sessionId").and_then(Value::as_str) {
+                session_id = id.to_string();
+            }
+            if created_at.is_none() {
+                created_at = ts;
+            }
+            continue;
+        }
+        if ty != "message" {
+            continue;
+        }
+        let meta = value.get("meta");
+        // Turns a delegated subagent ran are written inline, tagged with the
+        // Task call that spawned them. The Task result already carries what the
+        // subagent reported back, so its inner turns would only interleave a
+        // second conversation into this one.
+        if meta.and_then(|m| m.get("parentToolCallId")).is_some() {
+            continue;
+        }
+        let role = value.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "user" && role != "assistant" && role != "tool" {
+            continue;
+        }
+        let turn_id = value.get("id").and_then(Value::as_str).map(String::from);
+        let turn_model = meta
+            .and_then(|m| m.get("modelId"))
+            .and_then(Value::as_str)
+            .map(String::from);
+
+        let mut blocks: Vec<(String, String)> = Vec::new();
+        for block in value.get("blocks").and_then(Value::as_array).into_iter().flatten() {
+            let bty = block.get("type").and_then(Value::as_str).unwrap_or("");
+            let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+            match bty {
+                "text" if !text.trim().is_empty() => blocks.push(("text".to_string(), text.to_string())),
+                "thinking" if !text.trim().is_empty() => {
+                    blocks.push(("thinking".to_string(), text.to_string()))
+                }
+                "tool_call" => {
+                    blocks.push(("tool_use".to_string(), format_tool_use(&pi_tool_as_tool_use(block))));
+                    let result = pi_tool_result_text(block);
+                    if !result.trim().is_empty() {
+                        blocks.push((
+                            "tool_result".to_string(),
+                            format_tool_result(&serde_json::json!({ "content": result })),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+        if created_at.is_none() {
+            created_at = ts.clone();
+        }
+        if ts.is_some() {
+            updated_at = ts.clone();
+        }
+        for (i, (kind, text)) in blocks.into_iter().enumerate() {
+            let sender = match kind.as_str() {
+                "tool_use" | "tool_result" | "thinking" => "assistant".to_string(),
+                _ if role == "user" => "human".to_string(),
+                _ => "assistant".to_string(),
+            };
+            let msg_id = turn_id
+                .clone()
+                .map(|u| format!("{u}_{i}"))
+                .unwrap_or_else(|| format!("{session_id}_{}", messages.len()));
+            let model = if sender == "assistant" { turn_model.clone() } else { None };
+            messages.push(NormalizedMessage {
+                id: msg_id,
+                sender,
+                text,
+                created_at: ts.clone(),
+                kind,
+                model,
+            });
+        }
+    }
+
+    if messages.is_empty() {
+        return None;
+    }
+
+    let meta = path.parent().and_then(|dir| pi_session_meta(dir, &session_id));
+    // Pi keeps deleted sessions' transcripts around; mirror what it shows.
+    if meta.as_ref().is_some_and(|m| m.deleted) {
+        return None;
+    }
+    let (pi_title, cwd) = meta.map(|m| (m.title, m.cwd)).unwrap_or((None, None));
+
+    let first_user = messages
+        .iter()
+        .find(|m| m.sender == "human")
+        .map(|m| m.text.as_str());
+    let title = build_title(cwd.as_deref(), pi_title.as_deref().or(first_user));
+
+    Some(NormalizedConversation {
+        id: format!("pi:{session_id}"),
+        platform: "pi".to_string(),
+        title,
+        summary: cwd.clone().unwrap_or_default(),
+        cwd: cwd.unwrap_or_default(),
+        url: String::new(),
+        created_at,
+        updated_at,
+        messages,
+    })
+}
+
+// ─── DeepSeek Harness (~/.dsh/sessions/<project>/<session>/session.v4.jsonl.zstd) ─
+
+/// DeepSeek Harness stamps every event with epoch milliseconds.
+fn dsh_time(value: &Value) -> Option<String> {
+    let ms = value.get("time").and_then(Value::as_i64)?;
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+/// DeepSeek Harness names its tools in lowercase and passes `arguments` as a
+/// JSON string; reshape a call into the Claude Code `tool_use` form so
+/// bash/edit/write render through the same `format_tool_use` as theirs.
+fn dsh_tool_as_tool_use(part: &Value) -> Value {
+    let name = part.get("name").and_then(Value::as_str).unwrap_or("tool");
+    let input = part
+        .get("arguments")
+        .and_then(Value::as_str)
+        .and_then(|a| serde_json::from_str::<Value>(a).ok())
+        .unwrap_or(Value::Null);
+    let name = match name {
+        "bash" => "Bash",
+        "edit" => "Edit",
+        "write" => "Write",
+        "read" => "Read",
+        other => other,
+    };
+    serde_json::json!({ "name": name, "input": input })
+}
+
+fn dsh_text_parts(content: Option<&Value>) -> String {
+    content
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn parse_deepseek_harness_session(path: &Path) -> Option<NormalizedConversation> {
+    let file = File::open(path).ok()?;
+    // The session being worked on is appended to live, so its last zstd frame
+    // can be incomplete — reading just stops at the last whole line.
+    let decoder = zstd::stream::read::Decoder::new(file).ok()?;
+    let reader = BufReader::new(decoder);
+
+    let mut session_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut dsh_title: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut messages: Vec<NormalizedMessage> = Vec::new();
+    let mut created_at: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+
+    for line in reader.lines().map_while(Result::ok) {
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let data = value.get("data");
+
+        match ty {
+            "session" => {
+                // A subagent writes its own session file (tagged with the
+                // parent it ran for); the parent's tool result already carries
+                // what it reported back, so it isn't imported on its own.
+                if value.get("delegationDepth").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                    return None;
+                }
+                session_id = value.get("id").and_then(Value::as_str).map(String::from);
+                cwd = value.get("cwd").and_then(Value::as_str).map(String::from);
+                created_at = value
+                    .get("createdAt")
+                    .and_then(Value::as_i64)
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                continue;
+            }
+            // Later titles supersede earlier ones (a fallback snippet first,
+            // then the LLM-written one).
+            "session/title" => {
+                dsh_title = data
+                    .and_then(|d| d.get("title"))
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                    .map(String::from);
+                continue;
+            }
+            // The model is set per request, not on the reply it produced.
+            "request/header" => {
+                if let Some(m) = data
+                    .and_then(|d| d.pointer("/header/config/model"))
+                    .and_then(Value::as_str)
+                {
+                    model = Some(m.to_string());
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let ts = dsh_time(&value);
+        let seq = value.get("seq").and_then(Value::as_i64).unwrap_or(messages.len() as i64);
+        let mut blocks: Vec<(String, String)> = Vec::new();
+        let sender: &str;
+        match ty {
+            "user/message" => {
+                // Only what the human typed: the harness also injects system
+                // reminders, time context, skill catalogs, … as user-role
+                // messages, each tagged with its own `source.kind`.
+                let kind = data.and_then(|d| d.pointer("/source/kind")).and_then(Value::as_str);
+                if kind != Some("user") {
+                    continue;
+                }
+                let text = dsh_text_parts(data.and_then(|d| d.get("content")));
+                if !text.trim().is_empty() {
+                    blocks.push(("text".to_string(), text));
+                }
+                sender = "human";
+            }
+            "assistant/message" => {
+                let parts = data.and_then(|d| d.pointer("/message/content")).and_then(Value::as_array);
+                for part in parts.into_iter().flatten() {
+                    let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                    match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" if !text.trim().is_empty() => blocks.push(("text".to_string(), text.to_string())),
+                        "reasoning" if !text.trim().is_empty() => {
+                            blocks.push(("thinking".to_string(), text.to_string()))
+                        }
+                        "tool-call" => {
+                            blocks.push(("tool_use".to_string(), format_tool_use(&dsh_tool_as_tool_use(part))))
+                        }
+                        _ => {}
+                    }
+                }
+                sender = "assistant";
+            }
+            "tool/result" => {
+                let text = dsh_text_parts(data.and_then(|d| d.pointer("/message/content")));
+                if !text.trim().is_empty() {
+                    blocks.push((
+                        "tool_result".to_string(),
+                        format_tool_result(&serde_json::json!({ "content": text })),
+                    ));
+                }
+                sender = "assistant";
+            }
+            _ => continue,
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+        if created_at.is_none() {
+            created_at = ts.clone();
+        }
+        if ts.is_some() {
+            updated_at = ts.clone();
+        }
+        let sid = session_id.as_deref().unwrap_or("dsh");
+        for (i, (kind, text)) in blocks.into_iter().enumerate() {
+            messages.push(NormalizedMessage {
+                id: format!("{sid}_{seq}_{i}"),
+                sender: sender.to_string(),
+                text,
+                created_at: ts.clone(),
+                kind,
+                model: if sender == "assistant" { model.clone() } else { None },
+            });
+        }
+    }
+
+    let session_id = session_id?;
+    if messages.is_empty() {
+        return None;
+    }
+
+    let first_user = messages
+        .iter()
+        .find(|m| m.sender == "human")
+        .map(|m| m.text.as_str());
+    let title = build_title(cwd.as_deref(), dsh_title.as_deref().or(first_user));
+
+    Some(NormalizedConversation {
+        id: format!("dsh:{session_id}"),
+        platform: "deepseek-harness".to_string(),
+        title,
+        summary: cwd.clone().unwrap_or_default(),
+        cwd: cwd.unwrap_or_default(),
+        url: String::new(),
+        created_at,
+        updated_at,
+        messages,
+    })
+}
+
+#[cfg(test)]
+mod dsh_tests {
+    use super::*;
+
+    fn write_session(dir: &Path, lines: &[&str]) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("session.v4.jsonl.zstd");
+        let raw = lines.join("\n") + "\n";
+        std::fs::write(&path, zstd::stream::encode_all(raw.as_bytes(), 0).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn deepseek_harness_keeps_human_turns_and_agent_work_but_not_injected_context() {
+        let dir = std::env::temp_dir().join(format!("dsh_test_{}", std::process::id()));
+        let path = write_session(&dir.join("s1"), &[
+            r#"{"type":"session","version":4,"id":"session-abc","createdAt":1794932926000,"cwd":"/Users/dev/proj","isSeeded":false,"delegationDepth":0}"#,
+            r#"{"type":"request/header","seq":1,"time":1794932926001,"data":{"header":{"config":{"provider":"deepseek-official","model":"deepseek-v4-pro"}}}}"#,
+            r#"{"type":"user/message","seq":2,"time":1794932926002,"data":{"content":[{"type":"text","text":"fix the build"}],"source":{"kind":"user"},"role":"user"}}"#,
+            r#"{"type":"user/message","seq":3,"time":1794932926003,"data":{"content":[{"type":"text","text":"<system-reminder>cwd</system-reminder>"}],"source":{"kind":"runtime-context"},"role":"user"}}"#,
+            r#"{"type":"session/title","seq":4,"time":1794932926004,"data":{"title":"fix the b"}}"#,
+            r#"{"type":"session/title","seq":5,"time":1794932926005,"data":{"title":"Fix the build"}}"#,
+            r#"{"type":"assistant/message","seq":6,"time":1794932926006,"data":{"turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"reasoning","text":"look first"},{"type":"text","text":"Checking."},{"type":"tool-call","id":"c1","name":"bash","arguments":"{\"command\":\"cargo build\"}"}]}}}"#,
+            r#"{"type":"tool/result","seq":7,"time":1794932926007,"data":{"message":{"role":"tool","toolCallId":"c1","content":[{"type":"text","text":"ok"}]}}}"#,
+        ]);
+        let conv = parse_deepseek_harness_session(&path).expect("should parse");
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(conv.id, "dsh:session-abc");
+        assert_eq!(conv.platform, "deepseek-harness");
+        assert_eq!(conv.cwd, "/Users/dev/proj");
+        assert_eq!(conv.title, "proj · Fix the build");
+        let kinds: Vec<_> = conv.messages.iter().map(|m| (m.sender.as_str(), m.kind.as_str())).collect();
+        assert_eq!(kinds, vec![
+            ("human", "text"),
+            ("assistant", "thinking"),
+            ("assistant", "text"),
+            ("assistant", "tool_use"),
+            ("assistant", "tool_result"),
+        ]);
+        assert!(conv.messages[3].text.contains("```bash\ncargo build"), "got: {}", conv.messages[3].text);
+        assert_eq!(conv.messages[2].model.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(conv.messages[0].model, None);
+    }
+
+    #[test]
+    fn deepseek_harness_subagent_sessions_are_not_imported_separately() {
+        let dir = std::env::temp_dir().join(format!("dsh_sub_test_{}", std::process::id()));
+        let path = write_session(&dir.join("s2"), &[
+            r#"{"type":"session","version":4,"id":"sub-1","createdAt":1794932926000,"cwd":"/p","isSeeded":false,"delegationDepth":1,"origin":"subagent","parentSession":"session-abc"}"#,
+            r#"{"type":"user/message","seq":1,"time":1794932926001,"data":{"content":[{"type":"text","text":"do it"}],"source":{"kind":"user"},"role":"user"}}"#,
+        ]);
+        let conv = parse_deepseek_harness_session(&path);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(conv.is_none());
+    }
+}
+
+#[cfg(test)]
+mod pi_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_session(dir: &Path, id: &str) -> PathBuf {
+        let path = dir.join(format!("{id}.jsonl"));
+        let mut f = File::create(&path).unwrap();
+        writeln!(f, r#"{{"type":"session","schema":1,"sessionId":"{id}","createdAt":"2026-10-01T00:00:00Z"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","id":"u1","role":"user","blocks":[{{"type":"text","text":"fix the build"}}],"meta":{{}},"createdAt":"2026-10-01T00:00:01Z"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","id":"s1","role":"system","blocks":[{{"type":"text","text":"sys"}}],"meta":{{}},"createdAt":"2026-10-01T00:00:01Z"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","id":"a1","role":"assistant","blocks":[{{"type":"thinking","text":"hmm"}},{{"type":"text","text":"Running it."}}],"meta":{{"modelId":"gpt-6"}},"createdAt":"2026-10-01T00:00:02Z"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","id":"t1","role":"tool","toolName":"Bash","blocks":[{{"type":"tool_call","name":"Bash","args":{{"command":"make"}},"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}],"meta":{{}},"createdAt":"2026-10-01T00:00:03Z"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","id":"x1","role":"assistant","blocks":[{{"type":"text","text":"subagent chatter"}}],"meta":{{"parentToolCallId":"call_1"}},"createdAt":"2026-10-01T00:00:04Z"}}"#).unwrap();
+        path
+    }
+
+    #[test]
+    fn pi_session_keeps_turns_and_tool_calls_but_not_system_or_subagent_turns() {
+        let dir = std::env::temp_dir().join(format!("pi_parse_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_session(&dir, "sess-1");
+
+        let conv = parse_pi_session(&path).expect("should parse");
+        assert_eq!(conv.id, "pi:sess-1");
+        let kinds: Vec<(&str, &str)> =
+            conv.messages.iter().map(|m| (m.sender.as_str(), m.kind.as_str())).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("human", "text"),
+                ("assistant", "thinking"),
+                ("assistant", "text"),
+                ("assistant", "tool_use"),
+                ("assistant", "tool_result"),
+            ]
+        );
+        assert!(conv.messages[3].text.contains("make"));
+        assert_eq!(conv.messages[2].model.as_deref(), Some("gpt-6"));
+        assert_eq!(conv.created_at.as_deref(), Some("2026-10-01T00:00:00Z"));
+        assert!(conv.title.contains("fix the build"), "no pi.sqlite → title from first user turn");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pi_title_and_project_come_from_pi_sqlite_and_deleted_sessions_are_skipped() {
+        let root = std::env::temp_dir().join(format!("pi_meta_test_{}", std::process::id()));
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let db = Connection::open(root.join("pi.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT, name TEXT);
+             CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, project_id INTEGER,
+                                    deleted_at INTEGER, title_source TEXT);
+             INSERT INTO projects VALUES (1, '/Users/dev/findmoney', 'findmoney');
+             INSERT INTO sessions VALUES ('named', 'Mining setup', 1, NULL, 'manual');
+             INSERT INTO sessions VALUES ('placeholder', '新建任务', 1, NULL, 'default');
+             INSERT INTO sessions VALUES ('gone', 'Old', 1, 1700000000000, 'manual');",
+        )
+        .unwrap();
+        drop(db);
+
+        let named = parse_pi_session(&write_session(&sessions, "named")).unwrap();
+        assert_eq!(named.cwd, "/Users/dev/findmoney");
+        assert_eq!(named.title, "findmoney · Mining setup");
+
+        let placeholder = parse_pi_session(&write_session(&sessions, "placeholder")).unwrap();
+        assert_eq!(placeholder.title, "findmoney · fix the build");
+
+        assert!(parse_pi_session(&write_session(&sessions, "gone")).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

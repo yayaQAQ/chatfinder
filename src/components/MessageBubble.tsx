@@ -356,7 +356,7 @@ function MessageBubbleImpl({
             ? "bg-gradient-to-br from-stone-500 to-stone-700 text-white"
             : platform === "claude" || platform === "claude-code"
             ? "bg-gradient-to-br from-orange-400 to-rose-500 text-white"
-            : platform === "deepseek"
+            : platform === "deepseek" || platform === "deepseek-harness"
             ? "bg-gradient-to-br from-blue-500 to-indigo-600 text-white"
             : platform === "pi"
             ? "bg-gradient-to-br from-violet-400 to-purple-600 text-white"

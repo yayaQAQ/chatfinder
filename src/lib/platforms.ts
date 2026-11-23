@@ -8,7 +8,9 @@ const LABELS: Record<string, string> = {
   deepseek: "DeepSeek",
   "claude-code": "Claude Code",
   codex: "Codex",
-  agent: "Claude Code + Codex",
+  pi: "Pi Desktop",
+  "deepseek-harness": "DeepSeek Harness",
+  agent: "Claude Code + Codex + Pi + DeepSeek Harness",
 };
 
 // Kept out of LABELS and behind the build flag so the App Store bundle doesn't

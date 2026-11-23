@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md) | English
 
-A cross-platform desktop app (Tauri + React) for importing, browsing, and searching your AI chat history from **Claude**, **ChatGPT**, **DeepSeek**, and local coding agents (**Claude Code**, **Codex CLI**) — all stored locally in a single SQLite database.
+A cross-platform desktop app (Tauri + React) for importing, browsing, and searching your AI chat history from **Claude**, **ChatGPT**, **DeepSeek**, and local coding agents (**Claude Code**, **Codex CLI**, **DeepSeek Harness**) — all stored locally in a single SQLite database.
 
 ## Links
 
@@ -18,7 +18,7 @@ A cross-platform desktop app (Tauri + React) for importing, browsing, and search
   - Claude (`conversations.json` with `chat_messages`)
   - ChatGPT (`conversations.json` / split `conversations-NNN.json`, including inline image attachments)
   - DeepSeek (`conversations.json` with `mapping` + `fragments`, including model "thinking" blocks)
-- **Local agent session import** — scans `~/.claude/projects` and `~/.codex/sessions` for Claude Code / Codex CLI transcripts and imports them as conversations too, keeping tool calls, tool results and thinking blocks as separately filterable content.
+- **Local agent session import** — scans `~/.claude/projects`, `~/.codex/sessions` and `~/.dsh/sessions` for Claude Code / Codex CLI / DeepSeek Harness transcripts and imports them as conversations too, keeping tool calls, tool results and thinking blocks as separately filterable content.
 - **Resume in the terminal** — from a Claude Code / Codex session, open a terminal in that session's original working directory and run `claude --resume <id>` / `codex resume <id>`, with a proxy and extra CLI arguments preset. Works on all three platforms: Terminal.app or iTerm2 on macOS, Windows Terminal / PowerShell / cmd on Windows, and whichever of gnome-terminal, konsole, kitty and friends is installed on Linux. iTerm2 and Windows Terminal can open a tab in the window you already have open instead of a new one, and a copy button hands you the same command — spelled for the shell that will run it — if you would rather paste it yourself.
 - **MCP server** — a read-only, loopback-only HTTP MCP endpoint that lets local AI agents search this archive themselves: scope by working directory, full-text search, read a conversation, or pull up another Claude Code / Codex session by its uuid to see what it did. One-paste registration snippets for Claude Code, Codex and generic clients, with a self-service enrollment window so the token never lands in a transcript.
 - **Automatic agent sync** — rescans local agent sessions on a timer, so work you finish in a terminal turns up in the archive without a manual scan.
@@ -60,7 +60,7 @@ app/
 └── src-tauri/               # Rust backend
     └── src/
         ├── import.rs         # ZIP parsing + platform-specific normalization
-        ├── agent_scan.rs     # Claude Code / Codex local session discovery + import
+        ├── agent_scan.rs     # Claude Code / Codex / DeepSeek Harness local session discovery + import
         ├── autosync.rs       # Timed rescan of local agent sessions
         ├── mcp.rs            # Loopback MCP server exposing the archive to agents
         ├── db.rs             # SQLite schema + migrations

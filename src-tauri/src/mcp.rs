@@ -928,7 +928,8 @@ fn tool_search(conn: &Connection, args: &Value) -> Result<Value, String> {
 
 /// Turns whatever an agent is holding into conversation ids.
 ///
-/// A Claude Code or Codex session is stored as `cc:<uuid>` / `codex:<uuid>`,
+/// A Claude Code, Codex, Pi Desktop or DeepSeek Harness session is stored as
+/// `cc:<uuid>` / `codex:<uuid>` / `pi:<uuid>` / `dsh:session-<uuid>`,
 /// but an agent knows its session by the bare uuid — that is what the CLI
 /// prints, what `--resume` takes, and what names the transcript file. Requiring
 /// the stored form would mean the caller has to know a storage detail, so the
@@ -955,7 +956,7 @@ fn resolve_conversation_ids(conn: &Connection, input: &str) -> Result<Vec<String
     if exists(candidate) {
         return Ok(vec![candidate.to_string()]);
     }
-    for prefix in ["cc:", "codex:"] {
+    for prefix in ["cc:", "codex:", "pi:", "dsh:"] {
         let prefixed = format!("{prefix}{candidate}");
         if exists(&prefixed) {
             return Ok(vec![prefixed]);
@@ -968,6 +969,7 @@ fn resolve_conversation_ids(conn: &Connection, input: &str) -> Result<Vec<String
         .prepare(
             "SELECT id FROM conversations
              WHERE id = ?1 OR id LIKE 'cc:' || ?1 || '%' OR id LIKE 'codex:' || ?1 || '%'
+                OR id LIKE 'pi:' || ?1 || '%' OR id LIKE 'dsh:' || ?1 || '%'
                 OR id LIKE ?1 || '%'
              ORDER BY id LIMIT 10",
         )
@@ -1001,6 +1003,12 @@ fn session_fields(id: &str, platform: &str, cwd: &str) -> (Option<String>, Optio
     let Some(session_id) = (match platform {
         "claude-code" => id.strip_prefix("cc:"),
         "codex" => id.strip_prefix("codex:"),
+        // Pi Desktop sessions have an id but live in the desktop app, with no
+        // CLI command that reopens them.
+        "pi" => return (id.strip_prefix("pi:").map(String::from), None),
+        // DeepSeek Harness resumes through whichever profile the user boots
+        // (`dsh <profile> --resume`), which isn't recorded with the session.
+        "deepseek-harness" => return (id.strip_prefix("dsh:").map(String::from), None),
         // ZIP-imported web chats have no session and cannot be resumed.
         _ => None,
     }) else {
@@ -1235,7 +1243,7 @@ fn tool_definitions() -> Value {
                     "query": { "type": "string" },
                     "cwd": { "type": "string", "description": "Restrict to conversations recorded in this directory, its ancestors and its descendants." },
                     "cwd_scope": { "type": "string", "enum": ["tree", "exact", "off"], "description": "Default 'tree'." },
-                    "platform": { "type": "string", "enum": ["claude", "chatgpt", "deepseek", "claude-code", "codex"] },
+                    "platform": { "type": "string", "enum": ["claude", "chatgpt", "deepseek", "claude-code", "codex", "pi", "deepseek-harness"] },
                     "model": { "type": "string" },
                     "sender": { "type": "string", "enum": ["human", "assistant", "meta"], "description": "'human' searches only what you typed; 'assistant' only AI replies." },
                     "message_kind": { "type": "string", "enum": ["text", "tool_use", "tool_result", "thinking"] },
@@ -1385,7 +1393,7 @@ fn handle_message(app: &AppHandle, msg: &Value) -> Option<Value> {
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
                     "instructions": "This is the local ChatFinder archive of the user's own AI conversations \
-(Claude, ChatGPT, DeepSeek exports plus local Claude Code and Codex sessions). Call `overview` first, \
+(Claude, ChatGPT, DeepSeek exports plus local Claude Code, Codex, Pi Desktop and DeepSeek Harness sessions). Call `overview` first, \
 passing your current working directory as `cwd` — agent sessions are indexed by the directory they ran in, \
 so that is how you find prior work on the project at hand. Note that web chats have no directory: after \
 scoping by cwd, also search the whole library using the project name as a keyword. When you already know a \

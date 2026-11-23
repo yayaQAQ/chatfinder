@@ -18,6 +18,8 @@ const platformBadge: Record<string, string> = {
   deepseek:      "bg-blue-100 text-blue-700",
   "claude-code": "bg-amber-100 text-amber-700",
   codex:         "bg-sky-100 text-sky-700",
+  pi:            "bg-violet-100 text-violet-700",
+  "deepseek-harness": "bg-indigo-100 text-indigo-700",
 };
 
 // Unified item shape for keyboard nav

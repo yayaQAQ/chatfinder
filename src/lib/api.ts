@@ -2,7 +2,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 
 export interface ConversationSummary {
   id: string;
-  platform: "claude" | "chatgpt" | "deepseek" | "claude-code" | "codex";
+  platform: "claude" | "chatgpt" | "deepseek" | "claude-code" | "codex" | "pi" | "deepseek-harness";
   title: string;
   summary: string;
   url: string | null;
@@ -137,8 +137,8 @@ export interface EmbedConfig {
 }
 
 export interface AgentSource {
-  tool: string;          // "claude-code" | "codex"
-  label: string;         // "Claude Code" | "Codex"
+  tool: string;          // "claude-code" | "codex" | "pi" | "deepseek-harness"
+  label: string;         // "Claude Code" | "Codex" | "Pi Desktop" | "DeepSeek Harness"
   dir: string;           // absolute directory scanned (empty if unresolvable)
   session_count: number;
   message_count: number;

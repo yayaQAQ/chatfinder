@@ -22,6 +22,8 @@ const platformBadge: Record<string, string> = {
   deepseek:      "bg-blue-100 text-blue-700 border-blue-200",
   "claude-code": "bg-amber-100 text-amber-700 border-amber-200",
   codex:         "bg-sky-100 text-sky-700 border-sky-200",
+  pi:            "bg-violet-100 text-violet-700 border-violet-200",
+  "deepseek-harness": "bg-indigo-100 text-indigo-700 border-indigo-200",
 };
 
 const SORT_OPTIONS: { value: SortOption; labelKey: TranslationKey }[] = [
@@ -347,7 +349,7 @@ export function Conversations({
 
           {/* Quick platform pills — always visible so search + filter compose in one motion */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {(["", "claude", "chatgpt", "deepseek", "claude-code", "codex"] as const).map((p) => (
+            {(["", "claude", "chatgpt", "deepseek", "claude-code", "codex", "pi", "deepseek-harness"] as const).map((p) => (
               <button
                 key={p}
                 onClick={() => setPlatform(platform === p ? "" : p)}

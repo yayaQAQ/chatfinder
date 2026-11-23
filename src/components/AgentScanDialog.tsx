@@ -22,14 +22,18 @@ interface Props {
 const toolIconColor: Record<string, string> = {
   "claude-code": "bg-orange-100 text-orange-600",
   codex: "bg-sky-100 text-sky-600",
+  pi: "bg-violet-100 text-violet-600",
+  "deepseek-harness": "bg-blue-100 text-blue-600",
 };
 
-const TOOL_IDS = ["claude-code", "codex"];
+const TOOL_IDS = ["claude-code", "codex", "pi", "deepseek-harness"];
 const settingKey = (tool: string) => `agent_dir:${tool}`;
 
 const TOOL_DEFAULT_DIRS: Record<string, string> = {
   "claude-code": "~/.claude/projects",
   "codex": "~/.codex/sessions",
+  "pi": "~/.pi-desktop/sessions",
+  "deepseek-harness": "~/.dsh/sessions",
 };
 
 export function AgentScanDialog({ onClose, onImported }: Props) {
@@ -166,7 +170,7 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
             </div>
             <div>
               <h2 className="font-semibold text-stone-800">{t("agentScanDialog.title")}</h2>
-              <p className="text-xs text-stone-400">Claude Code · Codex</p>
+              <p className="text-xs text-stone-400">Claude Code · Codex · Pi Desktop · DeepSeek Harness</p>
             </div>
           </div>
           {!busy && (

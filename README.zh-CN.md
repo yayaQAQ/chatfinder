@@ -2,7 +2,7 @@
 
 中文 | [English](README.md)
 
-一款跨平台桌面应用（Tauri + React），用于导入、浏览和搜索你的 AI 聊天记录，支持 **Claude**、**ChatGPT**、**DeepSeek**，以及本地编程 Agent（**Claude Code**、**Codex CLI**）——所有数据都保存在本地的单一 SQLite 数据库中，不上传任何服务器。
+一款跨平台桌面应用（Tauri + React），用于导入、浏览和搜索你的 AI 聊天记录，支持 **Claude**、**ChatGPT**、**DeepSeek**，以及本地编程 Agent（**Claude Code**、**Codex CLI**、**DeepSeek Harness**）——所有数据都保存在本地的单一 SQLite 数据库中，不上传任何服务器。
 
 ## 链接
 
@@ -18,7 +18,7 @@
   - Claude（`conversations.json`，含 `chat_messages`）
   - ChatGPT（`conversations.json` / 分卷的 `conversations-NNN.json`，包含内嵌图片附件）
   - DeepSeek（`conversations.json`，含 `mapping` + `fragments`，包括模型的"思考过程"）
-- **本地 Agent 会话导入** — 扫描 `~/.claude/projects` 和 `~/.codex/sessions`，将 Claude Code / Codex CLI 的历史会话也一并导入为对话记录，工具调用、工具结果与思考过程都会保留并可分类显示。
+- **本地 Agent 会话导入** — 扫描 `~/.claude/projects`、`~/.codex/sessions` 和 `~/.dsh/sessions`，将 Claude Code / Codex CLI / DeepSeek Harness 的历史会话也一并导入为对话记录，工具调用、工具结果与思考过程都会保留并可分类显示。
 - **回到终端继续对话** — 在 Claude Code / Codex 的会话页一键打开终端，切换到该会话原本的工作目录并执行 `claude --resume <id>` / `codex resume <id>`，可预设代理与额外参数。三个平台都支持：macOS 上是系统终端或 iTerm2，Windows 上是 Windows Terminal / PowerShell / cmd，Linux 上则自动识别已安装的 gnome-terminal、konsole、kitty 等。iTerm2 与 Windows Terminal 还可以在你**已经开着的窗口**里新建标签页，而不是每次都弹一个新窗口；旁边的复制按钮会给出同一条命令（按将要运行它的 shell 拼写），想自己粘贴也行。
 - **MCP 服务** — 只读、只监听回环地址的 HTTP MCP 接口，让本地 AI agent 自己检索这份存档：按工作目录圈定范围、全文搜索、读取某个对话，或者直接用 uuid 调出另一个 Claude Code / Codex 会话看它做了什么。为 Claude Code、Codex 和通用客户端各准备了一条可直接粘贴的注册命令，并提供限时自助领取令牌的方式，避免令牌被写进对话记录。
 - **自动同步 Agent 会话** — 定时重新扫描本机的 agent 会话，在终端里刚做完的工作不用手动点扫描就会进库。
@@ -60,7 +60,7 @@ app/
 └── src-tauri/               # Rust 后端
     └── src/
         ├── import.rs         # ZIP 解析 + 各平台数据归一化
-        ├── agent_scan.rs     # Claude Code / Codex 本地会话发现与导入
+        ├── agent_scan.rs     # Claude Code / Codex / DeepSeek Harness 本地会话发现与导入
         ├── autosync.rs       # 定时重新扫描本地 agent 会话
         ├── mcp.rs            # 回环 MCP 服务，把存档开放给 agent
         ├── db.rs             # SQLite 表结构 + 迁移
