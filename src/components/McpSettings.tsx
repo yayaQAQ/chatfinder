@@ -11,12 +11,14 @@ interface Props {
 const CLIENT_LABEL = {
   claude_code: "mcpSettings.clientClaudeCode",
   codex: "mcpSettings.clientCodex",
+  agy: "mcpSettings.clientAgy",
   json: "mcpSettings.clientJson",
 } as const;
 
 const CLIENT_HINT = {
   claude_code: "mcpSettings.hintClaudeCode",
   codex: "mcpSettings.hintCodex",
+  agy: "mcpSettings.hintAgy",
   json: "mcpSettings.hintJson",
 } as const;
 

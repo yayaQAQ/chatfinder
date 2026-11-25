@@ -105,7 +105,7 @@ export interface AutoSyncStatus {
 }
 
 export interface McpSetupSnippet {
-  client: "claude_code" | "codex" | "json";
+  client: "claude_code" | "codex" | "agy" | "json";
   /** "powershell" replaces "shell" when the host is Windows. */
   kind: "shell" | "powershell" | "toml" | "json";
   content: string;

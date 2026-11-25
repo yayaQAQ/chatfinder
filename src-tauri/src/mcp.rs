@@ -1805,7 +1805,7 @@ pub fn start_if_enabled(app: &AppHandle) {
 /// where-to-put-it hint from `client`, so this stays language-neutral.
 #[derive(Serialize)]
 pub struct SetupSnippet {
-    /// "claude_code" | "codex" | "json"
+    /// "claude_code" | "codex" | "agy" | "json"
     pub client: String,
     /// Syntax to highlight and how to present it: "shell" | "toml" | "json".
     pub kind: String,
@@ -1822,7 +1822,8 @@ pub struct SetupSnippet {
 /// Claude Code takes a one-liner. Codex accepts a streamable-HTTP server too,
 /// but `codex mcp add` can only reference a bearer token through an environment
 /// variable, so a config block with an inline header is one paste instead of
-/// two steps. Everything else follows the conventional `mcpServers` JSON.
+/// two steps. Antigravity's `agy mcp add` takes the header inline, like Claude
+/// Code. Everything else follows the conventional `mcpServers` JSON.
 fn setup_snippets(url: &str, token: &str) -> Vec<SetupSnippet> {
     setup_snippets_for(url, token, cfg!(target_os = "windows"))
 }
@@ -1836,19 +1837,24 @@ fn setup_snippets_for(url: &str, token: &str, powershell: bool) -> Vec<SetupSnip
             "claude mcp add --scope user --transport http {SERVER_NAME} {url} --header \"Authorization: Bearer {tok}\""
         )
     };
+    // `agy` rejects flags placed after the server name, so the header leads.
+    let agy_add = |tok: &str| {
+        format!("agy mcp add --header \"Authorization: Bearer {tok}\" {SERVER_NAME} {url}")
+    };
     let codex_toml = |tok: &str| {
         format!(
             "[mcp_servers.{SERVER_NAME}]\nurl = \"{url}\"\n\n[mcp_servers.{SERVER_NAME}.http_headers]\nAuthorization = \"Bearer {tok}\""
         )
     };
 
-    let (shell_kind, claude_enroll, codex_enroll) = if powershell {
+    let (shell_kind, claude_enroll, agy_enroll, codex_enroll) = if powershell {
         // `.Trim()` because the endpoint answers with a bare text body, and a
         // trailing newline would travel into the Authorization header.
         let fetch = format!("$TOKEN = (Invoke-RestMethod -Uri {enroll_url}).Trim()");
         (
             "powershell",
             format!("{fetch}; {}", claude_add("$TOKEN")),
+            format!("{fetch}; {}", agy_add("$TOKEN")),
             // A here-string keeps the TOML literal: PowerShell expands $TOKEN
             // inside it but leaves the quotes and newlines alone.
             format!(
@@ -1861,6 +1867,7 @@ fn setup_snippets_for(url: &str, token: &str, powershell: bool) -> Vec<SetupSnip
         (
             "shell",
             format!("{fetch} && {}", claude_add("$TOKEN")),
+            format!("{fetch} && {}", agy_add("$TOKEN")),
             // printf keeps the token in an argument rather than in the format
             // string, so a stray % in it cannot be interpreted.
             format!(
@@ -1883,6 +1890,12 @@ fn setup_snippets_for(url: &str, token: &str, powershell: bool) -> Vec<SetupSnip
             // `codex mcp add` can only point at an environment variable name,
             // never an inline header, so the config block is appended directly.
             enroll: Some(codex_enroll),
+        },
+        SetupSnippet {
+            client: "agy".into(),
+            kind: shell_kind.into(),
+            content: agy_add(token),
+            enroll: Some(agy_enroll),
         },
         SetupSnippet {
             client: "json".into(),
@@ -2220,13 +2233,28 @@ mod tests {
     }
 
     #[test]
+    fn agy_flags_come_before_the_server_name() {
+        // `agy mcp add` rejects any flag placed after <name>, so a header at
+        // the end would make the whole command fail.
+        for ps in [true, false] {
+            let snippets = setup_snippets_for("http://127.0.0.1:8722/mcp", "tok", ps);
+            let agy = snippets.iter().find(|s| s.client == "agy").unwrap();
+            for cmd in [&agy.content, agy.enroll.as_ref().unwrap()] {
+                let header = cmd.find("--header").expect(cmd);
+                let name = cmd.find(&format!(" {SERVER_NAME} ")).expect(cmd);
+                assert!(header < name, "got: {cmd}");
+            }
+        }
+    }
+
+    #[test]
     fn gui_configured_clients_get_no_enrollment_command() {
         // A shell one-liner cannot fill in someone's config UI, so offering one
         // would only mislead.
         let snippets = setup_snippets("http://127.0.0.1:8722/mcp", "tok");
         let json = snippets.iter().find(|s| s.client == "json").unwrap();
         assert!(json.enroll.is_none());
-        assert_eq!(snippets.iter().filter(|s| s.enroll.is_some()).count(), 2);
+        assert_eq!(snippets.iter().filter(|s| s.enroll.is_some()).count(), 3);
     }
 
     #[test]
