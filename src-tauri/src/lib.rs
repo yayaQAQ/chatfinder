@@ -99,6 +99,7 @@ pub fn run() {
             commands::launch_resume_terminal,
             commands::terminal_env,
             commands::reveal_data_dir,
+            commands::reveal_conversation_source,
             mcp::mcp_status,
             mcp::mcp_set_enabled,
             mcp::mcp_set_port,

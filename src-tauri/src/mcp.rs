@@ -1026,7 +1026,7 @@ fn session_fields(id: &str, platform: &str, cwd: &str) -> (Option<String>, Optio
 
 fn conversation_header(conn: &Connection, id: &str) -> Result<Value, String> {
     conn.query_row(
-        "SELECT id, platform, title, url, created_at, updated_at, message_count, models, cwd, imported_at
+        "SELECT id, platform, title, url, created_at, updated_at, message_count, models, cwd, imported_at, source_path
          FROM conversations WHERE id = ?1",
         [id],
         |r| {
@@ -1048,6 +1048,9 @@ fn conversation_header(conn: &Connection, id: &str) -> Result<Value, String> {
                 "message_count": message_count,
                 "models": models.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
                 "cwd": cwd,
+                // The original transcript / export file, for an agent that wants
+                // the raw source rather than ChatFinder's normalized copy.
+                "source_path": r.get::<_, String>(10)?,
                 "session_id": session_id,
                 "resume_command": resume_command,
                 // Imports are snapshots taken by a scan, not a live mirror. Saying

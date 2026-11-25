@@ -31,7 +31,8 @@ pub fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
             content_hash TEXT NOT NULL DEFAULT '',
             imported_at TEXT NOT NULL,
             import_batch_id TEXT,
-            cwd TEXT NOT NULL DEFAULT ''
+            cwd TEXT NOT NULL DEFAULT '',
+            source_path TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS messages (
@@ -129,6 +130,10 @@ pub fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
     add_column_if_missing(&conn, "messages", "kind", "TEXT NOT NULL DEFAULT 'text'")?;
     add_column_if_missing(&conn, "messages", "model", "TEXT")?;
     add_column_if_missing(&conn, "conversations", "models", "TEXT NOT NULL DEFAULT ''")?;
+    //  - `conversations.source_path` — the file a conversation was read from, so
+    //    users can hand the original transcript to another agent. Filled in for
+    //    old rows the next time their source is scanned (see persist_conversations).
+    add_column_if_missing(&conn, "conversations", "source_path", "TEXT NOT NULL DEFAULT ''")?;
 
     Ok(conn)
 }

@@ -11,6 +11,8 @@ export interface ConversationSummary {
   message_count: number;
   /** Distinct models used in this conversation, first-appearance order. */
   models: string[];
+  /** File this conversation was imported from (session transcript or export ZIP); "" if not yet recorded. */
+  source_path: string;
 }
 
 export interface MessageRow {
@@ -291,6 +293,7 @@ export const api = {
     invoke<void>("launch_resume_terminal", { command, cwd }),
   terminalEnv: () => invoke<TerminalEnv>("terminal_env"),
   revealDataDir: () => invoke<string>("reveal_data_dir"),
+  revealConversationSource: (id: string) => invoke<string>("reveal_conversation_source", { id }),
   autoSyncStatus: () => invoke<AutoSyncStatus>("autosync_status"),
   autoSyncSetEnabled: (enabled: boolean) => invoke<AutoSyncStatus>("autosync_set_enabled", { enabled }),
   autoSyncSetInterval: (minutes: number) => invoke<AutoSyncStatus>("autosync_set_interval", { minutes }),

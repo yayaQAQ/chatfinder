@@ -22,6 +22,9 @@ pub struct NormalizedConversation {
     /// Working directory the session ran in. Only local agent sessions
     /// (Claude Code / Codex) have one; ZIP-imported platforms leave it empty.
     pub cwd: String,
+    /// File this conversation was read from: the session transcript for agent
+    /// sessions, the export ZIP for ZIP imports.
+    pub source_path: String,
     pub url: String,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
@@ -44,6 +47,9 @@ pub struct ConversationSummary {
     pub models: Vec<String>,
     /// Working directory, for agent sessions. Empty for everything else.
     pub cwd: String,
+    /// File this conversation was imported from. Empty for rows imported
+    /// before the column existed, until the source is scanned again.
+    pub source_path: String,
 }
 
 #[derive(Debug, Serialize, Clone)]

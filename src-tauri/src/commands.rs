@@ -106,7 +106,7 @@ pub fn list_conversations(
     if trimmed_query.is_empty() {
         let model_sql = model_clause("models", 6);
         let sql = format!(
-            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd
+            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path
              FROM conversations
              WHERE (?1 = '' OR platform = ?1)
                AND (?2 = '' OR DATE(COALESCE(updated_at, created_at, imported_at)) >= ?2)
@@ -133,13 +133,14 @@ pub fn list_conversations(
                 message_count: row.get(7).map_err(|e| e.to_string())?,
                 models: split_models(&row.get::<_, String>(8).map_err(|e| e.to_string())?),
                 cwd: row.get(9).map_err(|e| e.to_string())?,
+                source_path: row.get(10).map_err(|e| e.to_string())?,
             });
         }
     } else {
         let fts_query = format!("{}*", trimmed_query.replace('"', " "));
         let model_sql = model_clause("c.models", 7);
         let sql = format!(
-            "SELECT c.id, c.platform, c.title, c.summary, c.url, c.created_at, c.updated_at, c.message_count, c.models, c.cwd
+            "SELECT c.id, c.platform, c.title, c.summary, c.url, c.created_at, c.updated_at, c.message_count, c.models, c.cwd, c.source_path
              FROM search_index si
              JOIN conversations c ON c.id = si.conversation_id
              WHERE si.text MATCH ?1
@@ -172,6 +173,7 @@ pub fn list_conversations(
                 message_count: row.get(7).map_err(|e| e.to_string())?,
                 models: split_models(&row.get::<_, String>(8).map_err(|e| e.to_string())?),
                 cwd: row.get(9).map_err(|e| e.to_string())?,
+                source_path: row.get(10).map_err(|e| e.to_string())?,
             });
         }
         let start = offset.max(0) as usize;
@@ -226,7 +228,7 @@ pub fn get_conversation(
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let conv = conn
         .query_row(
-            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd FROM conversations WHERE id = ?1",
+            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path FROM conversations WHERE id = ?1",
             params![id],
             |row| {
                 Ok(ConversationSummary {
@@ -240,6 +242,7 @@ pub fn get_conversation(
                     message_count: row.get(7)?,
                     models: split_models(&row.get::<_, String>(8)?),
                 cwd: row.get(9)?,
+                source_path: row.get(10)?,
                 })
             },
         )
@@ -275,7 +278,7 @@ pub fn list_conversations_by_path(state: State<DbState>, path: String) -> Result
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd
+            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path
              FROM conversations
              WHERE cwd = ?1 AND cwd != ''
              ORDER BY COALESCE(updated_at, created_at) DESC",
@@ -294,6 +297,7 @@ pub fn list_conversations_by_path(state: State<DbState>, path: String) -> Result
                 message_count: row.get(7)?,
                 models: split_models(&row.get::<_, String>(8)?),
                 cwd: row.get(9)?,
+                source_path: row.get(10)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -482,6 +486,46 @@ pub fn search_all(
     let model = model_filter.unwrap_or_default();
     let role_filter = role.unwrap_or_default();
 
+    // A pasted conversation id ("cc:<uuid>", a bare session uuid, a ChatGPT
+    // id…) isn't in the FTS index, and its ':' even reads as FTS column syntax
+    // and fails the MATCH. So ids are matched against conversations.id directly
+    // and listed first; the structural filters still apply.
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if trimmed.len() >= 6 && !trimmed.contains(char::is_whitespace) {
+        let model_sql = model_clause("models", 7);
+        let sql = format!(
+            "SELECT id, title, platform, updated_at, created_at
+             FROM conversations
+             WHERE INSTR(id, ?1) > 0
+               AND (?2 = '' OR platform = ?2)
+               AND (?3 = '' OR DATE(COALESCE(updated_at, created_at)) >= ?3)
+               AND (?4 = '' OR DATE(COALESCE(updated_at, created_at)) <= ?4)
+               AND (?5 = 0 OR message_count >= ?5)
+               AND (?6 = 0 OR message_count <= ?6)
+               AND {model_sql}
+             ORDER BY (id = ?1) DESC, COALESCE(updated_at, created_at) DESC LIMIT 20"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(params![trimmed, plat_filter, df, dt, min_msg, max_msg, model])
+            .map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let conversation_id: String = row.get(0).map_err(|e| e.to_string())?;
+            seen.insert(conversation_id.clone());
+            hits.push(SearchHit {
+                ref_id: conversation_id.clone(),
+                snippet: conversation_id.clone(),
+                conversation_id,
+                kind: "title".to_string(),
+                conversation_title: row.get(1).map_err(|e| e.to_string())?,
+                platform: row.get(2).map_err(|e| e.to_string())?,
+                updated_at: row.get(3).map_err(|e| e.to_string())?,
+                created_at: row.get(4).map_err(|e| e.to_string())?,
+            });
+        }
+    }
+
     let fts_query = format!("{}*", trimmed.replace('"', " "));
     // LEFT JOIN messages: si.ref_id is a message id for kind='message' hits and a
     // conversation id for kind='title' hits, so title hits get sender=NULL and are
@@ -505,12 +549,19 @@ pub fn search_all(
          ORDER BY bm25(search_index) ASC LIMIT 400"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query(params![fts_query, plat_filter, df, dt, min_msg, max_msg, role_filter, model])
-        .map_err(|e| e.to_string())?;
-    let mut hits = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+    let mut rows = match stmt.query(params![fts_query, plat_filter, df, dt, min_msg, max_msg, role_filter, model]) {
+        Ok(rows) => rows,
+        // The query wasn't valid FTS syntax (e.g. "cc:<uuid>") but did match an id.
+        Err(_) if !hits.is_empty() => return Ok(hits),
+        Err(e) => return Err(e.to_string()),
+    };
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(_) if !hits.is_empty() => break,
+            Err(e) => return Err(e.to_string()),
+        };
         let conversation_id: String = row.get(1).map_err(|e| e.to_string())?;
         if !seen.insert(conversation_id.clone()) { continue; }
         hits.push(SearchHit {
@@ -1257,6 +1308,26 @@ pub fn reveal_data_dir(app: tauri::AppHandle) -> Result<String, String> {
         .open_path(data_dir.to_string_lossy(), None::<&str>)
         .map_err(|e| e.to_string())?;
     Ok(data_dir.to_string_lossy().into_owned())
+}
+
+/// Reveal the file a conversation was imported from (agent session transcript
+/// or export ZIP) in the system file manager.
+#[tauri::command]
+pub fn reveal_conversation_source(app: tauri::AppHandle, state: State<DbState>, id: String) -> Result<String, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let path: String = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        conn.query_row("SELECT source_path FROM conversations WHERE id = ?1", params![id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+    };
+    if path.is_empty() {
+        return Err("source path unknown".to_string());
+    }
+    if !std::path::Path::new(&path).exists() {
+        return Err(format!("file no longer exists: {path}"));
+    }
+    app.opener().reveal_item_in_dir(&path).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 /// Open a terminal and run `command` (e.g. `claude --resume <id>`) inside it.

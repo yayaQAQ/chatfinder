@@ -4,7 +4,7 @@ import { useParams, useSearchParams, useNavigate } from "react-router-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ArrowLeft, ExternalLink, Star, MessageSquare, Copy, Check, PanelRightClose, PanelRight,
-  Search, ChevronUp, ChevronDown, X, Trash2, FolderOpen, Settings, ListFilter,
+  Search, ChevronUp, ChevronDown, X, Trash2, FolderOpen, Settings, ListFilter, FileText,
 } from "lucide-react";
 import { api, type ConversationSummary, type MessageRow, type TerminalEnv } from "../lib/api";
 import { FavoriteModal } from "../components/FavoriteModal";
@@ -57,6 +57,7 @@ export function ConversationDetail({ onDataChanged }: { onDataChanged?: () => vo
   const [messages, setMessages] = useState<MessageRow[]>([]);
   const [loading, setLoading]   = useState(true);
   const [idCopied, setIdCopied] = useState(false);
+  const [sourceCopied, setSourceCopied] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [pathDialogOpen, setPathDialogOpen] = useState(false);
@@ -392,6 +393,37 @@ export function ConversationDetail({ onDataChanged }: { onDataChanged?: () => vo
               {conv.id.slice(0, 8)}…
             </button>
           </div>
+          {/* The original transcript / export file — handy for pointing
+              another agent at the raw conversation instead of retyping it. */}
+          {conv.source_path ? (
+            <div className="mt-0.5 flex max-w-full items-center gap-1 font-mono text-[11px] text-stone-400">
+              <button
+                onClick={async () => {
+                  await clipboardWrite(conv.source_path).catch(() => navigator.clipboard.writeText(conv.source_path));
+                  setSourceCopied(true);
+                  push(t("conversationDetail.sourcePathCopied"), "success");
+                  setTimeout(() => setSourceCopied(false), 1800);
+                }}
+                title={t("conversationDetail.copySourcePath")}
+                className="flex min-w-0 items-center gap-1 rounded-md px-0.5 transition-colors hover:text-orange-600"
+              >
+                {sourceCopied ? <Check size={11} className="shrink-0" /> : <FileText size={11} className="shrink-0" />}
+                <span className="truncate">{conv.source_path}</span>
+              </button>
+              <button
+                onClick={() => api.revealConversationSource(conv.id).catch((e) => push(String(e), "error"))}
+                title={t("conversationDetail.revealSource")}
+                className="shrink-0 rounded-md p-0.5 transition-colors hover:bg-stone-100 hover:text-orange-600"
+              >
+                <ExternalLink size={11} />
+              </button>
+            </div>
+          ) : (
+            <p className="mt-0.5 flex items-center gap-1 text-[11px] text-stone-300" title={t("conversationDetail.sourceUnknown")}>
+              <FileText size={11} className="shrink-0" />
+              <span className="truncate">{t("conversationDetail.sourceUnknown")}</span>
+            </p>
+          )}
           {conv.summary && (
             <button
               onClick={() => setPathDialogOpen(true)}
