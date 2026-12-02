@@ -5,7 +5,7 @@
 set -e
 
 APP_NAME="ChatFinder"
-APP_PATH="$(dirname "$0")/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/ChatFinder.app"
+APP_PATH="/Users/a1-6/PycharmProjects/remake_history/app/src-tauri/target/release/bundle/macos/ChatFinder.app"
 OUTPUT_DIR="$HOME/Desktop/AppStore-Screenshots"
 
 # Window position: start just below menu bar (~45pt)
