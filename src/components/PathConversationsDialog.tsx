@@ -4,14 +4,9 @@ import { X, FolderOpen, Loader2, MessageSquare, Search, FileText, Heading } from
 import { api, type ConversationSummary, type SearchHit } from "../lib/api";
 import { FtsSnippet } from "../lib/highlight";
 import { useI18n, formatRelativeDate } from "../lib/i18n";
-import { platformLabel } from "../lib/platforms";
+import { platformLabel, PLATFORM_GRADIENT } from "../lib/platforms";
 
-const platformColor: Record<string, string> = {
-  "claude-code": "from-amber-400 to-orange-600",
-  codex: "from-sky-400 to-indigo-500",
-  pi: "from-violet-400 to-purple-600",
-  "deepseek-harness": "from-blue-500 to-indigo-600",
-};
+const platformColor = PLATFORM_GRADIENT;
 
 export function PathConversationsDialog({
   path,

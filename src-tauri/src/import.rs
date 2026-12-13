@@ -124,6 +124,7 @@ fn parse_claude(arr: Vec<Value>) -> Vec<NormalizedConversation> {
                                 created_at: mcreated,
                                 kind: "text".to_string(),
                                 model: None,
+                                meta: None,
                             })
                         })
                         .collect()
@@ -140,6 +141,7 @@ fn parse_claude(arr: Vec<Value>) -> Vec<NormalizedConversation> {
                 created_at,
                 updated_at,
                 messages,
+                usage: Default::default(),
             })
         })
         .collect()
@@ -237,32 +239,6 @@ fn build_chatgpt_image_map(zip_path: &str) -> std::collections::HashMap<String, 
         map.insert(file_id.to_string(), format!("data:{mime};base64,{b64}"));
     }
     map
-}
-
-// Strip markdown images whose src is a data URI so they don't bloat the FTS index.
-fn strip_data_uris_for_fts(text: &str) -> std::borrow::Cow<str> {
-    if !text.contains("](data:") {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(img_start) = rest.find("![") {
-        out.push_str(&rest[..img_start]);
-        let tail = &rest[img_start + 2..];
-        // Expect ](data: somewhere after the alt text
-        if let Some(bracket) = tail.find("](data:") {
-            let after_paren = &tail[bracket + 2..];
-            if let Some(close) = after_paren.find(')') {
-                out.push_str("[图片]");
-                rest = &after_paren[close + 1..];
-                continue;
-            }
-        }
-        out.push_str("![");
-        rest = tail;
-    }
-    out.push_str(rest);
-    std::borrow::Cow::Owned(out)
 }
 
 fn extract_chatgpt_text(
@@ -366,6 +342,7 @@ fn parse_chatgpt(
                             created_at: unix_secs_to_iso(ts),
                             kind: "text".to_string(),
                             model,
+                            meta: None,
                         },
                     ));
                 }
@@ -384,6 +361,7 @@ fn parse_chatgpt(
                 created_at,
                 updated_at,
                 messages,
+                usage: Default::default(),
             })
         })
         .collect()
@@ -492,6 +470,7 @@ fn parse_deepseek(arr: Vec<Value>) -> Vec<NormalizedConversation> {
                                 created_at: ts,
                                 kind: "text".to_string(),
                                 model,
+                                meta: None,
                             });
                         }
                     }
@@ -520,6 +499,7 @@ fn parse_deepseek(arr: Vec<Value>) -> Vec<NormalizedConversation> {
                 created_at,
                 updated_at,
                 messages,
+                usage: Default::default(),
             })
         })
         .collect()
@@ -538,7 +518,11 @@ fn content_hash(conv: &NormalizedConversation) -> String {
         // Likewise for sender: lets a classification fix (e.g. pasted-content
         // turns once mis-tagged "meta") reach already-imported sessions.
         hasher.update(m.sender.as_bytes());
+        hasher.update(m.kind.as_bytes());
+        hasher.update(m.meta.as_deref().unwrap_or("").as_bytes());
     }
+    let u = &conv.usage;
+    hasher.update(format!("{}/{}/{}/{}", u.input, u.output, u.cache_read, u.cache_write).as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
@@ -667,21 +651,23 @@ pub(crate) fn persist_conversations(
     // message across tens of thousands of them.
     let mut conv_stmt = tx
         .prepare(
-            "INSERT INTO conversations (id, platform, title, summary, url, created_at, updated_at, message_count, models, content_hash, imported_at, import_batch_id, cwd, source_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "INSERT INTO conversations (id, platform, title, summary, url, created_at, updated_at, message_count, models, content_hash, imported_at, import_batch_id, cwd, source_path, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 platform=excluded.platform, title=excluded.title, summary=excluded.summary,
                 url=excluded.url, created_at=excluded.created_at, updated_at=excluded.updated_at,
                 message_count=excluded.message_count, models=excluded.models,
                 content_hash=excluded.content_hash, cwd=excluded.cwd, source_path=excluded.source_path,
+                tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out,
+                tokens_cache_read=excluded.tokens_cache_read, tokens_cache_write=excluded.tokens_cache_write,
                 imported_at=excluded.imported_at, import_batch_id=excluded.import_batch_id",
         )
         .map_err(|e| e.to_string())?;
     let mut msg_stmt = tx
         .prepare(
-            "INSERT INTO messages (id, conversation_id, sender, text, created_at, seq, kind, model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET text=excluded.text, sender=excluded.sender, created_at=excluded.created_at, seq=excluded.seq, kind=excluded.kind, model=excluded.model",
+            "INSERT INTO messages (id, conversation_id, sender, text, created_at, seq, kind, model, meta)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET text=excluded.text, sender=excluded.sender, created_at=excluded.created_at, seq=excluded.seq, kind=excluded.kind, model=excluded.model, meta=excluded.meta",
         )
         .map_err(|e| e.to_string())?;
     let mut fts_stmt = tx
@@ -711,7 +697,11 @@ pub(crate) fn persist_conversations(
                 now,
                 batch_id,
                 conv.cwd,
-                conv.source_path
+                conv.source_path,
+                conv.usage.input,
+                conv.usage.output,
+                conv.usage.cache_read,
+                conv.usage.cache_write
             ])
             .map_err(|e| e.to_string())?;
 
@@ -724,6 +714,7 @@ pub(crate) fn persist_conversations(
             ])
             .map_err(|e| e.to_string())?;
 
+        crate::search::mark_indexed(tx, &conv.id).map_err(|e| e.to_string())?;
         for (seq, msg) in conv.messages.iter().enumerate() {
             msg_stmt
                 .execute(params![
@@ -734,11 +725,12 @@ pub(crate) fn persist_conversations(
                     msg.created_at,
                     seq as i64,
                     msg.kind,
-                    msg.model
+                    msg.model,
+                    msg.meta
                 ])
                 .map_err(|e| e.to_string())?;
 
-            let fts_text = strip_data_uris_for_fts(&msg.text);
+            let fts_text = crate::search::fts_text(&msg.kind, &msg.text);
             fts_stmt
                 .execute(params![msg.id, conv.id, "message", fts_text.as_ref()])
                 .map_err(|e| e.to_string())?;
@@ -829,7 +821,9 @@ mod parser_version_tests {
                 created_at: Some("2026-01-01T00:00:00Z".to_string()),
                 kind: "text".to_string(),
                 model: None,
+                meta: None,
             }],
+            usage: Default::default(),
         }
     }
 
@@ -931,6 +925,7 @@ mod model_persistence_tests {
             created_at: Some("2026-01-01T00:00:00Z".to_string()),
             kind: "text".to_string(),
             model: model.map(String::from),
+            meta: None,
         }
     }
 
@@ -959,6 +954,7 @@ mod model_persistence_tests {
                 msg("m3", "assistant", Some("claude-opus-5")),
                 msg("m4", "assistant", Some("claude-sonnet-4-6")),
             ],
+            usage: Default::default(),
         };
 
         let tx = db_conn.transaction().unwrap();

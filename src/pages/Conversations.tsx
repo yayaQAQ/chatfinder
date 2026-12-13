@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { listen } from "@tauri-apps/api/event";
 import {
   Search, MessageSquare, Inbox, Loader2, X,
   SlidersHorizontal, ArrowUpDown, Calendar, Hash, BrainCircuit,
@@ -11,20 +12,12 @@ import { getRecentSearches, addRecentSearch, removeRecentSearch } from "../lib/s
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useToast } from "../lib/toast";
 import { useI18n, formatRelativeDate, type TranslationKey } from "../lib/i18n";
-import { platformLabel } from "../lib/platforms";
+import { platformLabel, PLATFORM_BADGE, AGENT_PLATFORMS } from "../lib/platforms";
 import { modelLabel, modelFamily, modelBadgeClass } from "../lib/models";
 
 const PAGE_SIZE = 60;
 
-const platformBadge: Record<string, string> = {
-  claude:        "bg-orange-100 text-orange-700 border-orange-200",
-  chatgpt:       "bg-emerald-100 text-emerald-700 border-emerald-200",
-  deepseek:      "bg-blue-100 text-blue-700 border-blue-200",
-  "claude-code": "bg-amber-100 text-amber-700 border-amber-200",
-  codex:         "bg-sky-100 text-sky-700 border-sky-200",
-  pi:            "bg-violet-100 text-violet-700 border-violet-200",
-  "deepseek-harness": "bg-indigo-100 text-indigo-700 border-indigo-200",
-};
+const platformBadge = PLATFORM_BADGE;
 
 const SORT_OPTIONS: { value: SortOption; labelKey: TranslationKey }[] = [
   { value: "newest",          labelKey: "conversations.sortNewest" },
@@ -169,6 +162,15 @@ export function Conversations({
     return () => observer.disconnect();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasQuery, platform, dateFrom, dateTo, minMsg, maxMsg, model, sort, items.length, hasMore, loading, loadingMore]);
+
+  // After an upgrade the full-text index is rebuilt in the background; until
+  // it's done keyword results can be missing hits, so say so.
+  const [indexPending, setIndexPending] = useState(0);
+  useEffect(() => {
+    api.searchIndexPending().then(setIndexPending).catch(() => {});
+    const un = listen<number>("search-index:progress", (e) => setIndexPending(e.payload));
+    return () => { un.then((f) => f()); };
+  }, []);
 
   // ── Search mode (query present): keyword or semantic hits + favorites ──
   const embedAvail = embedIndexed > 0;
@@ -349,7 +351,7 @@ export function Conversations({
 
           {/* Quick platform pills — always visible so search + filter compose in one motion */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {(["", "claude", "chatgpt", "deepseek", "claude-code", "codex", "pi", "deepseek-harness"] as const).map((p) => (
+            {(["", "claude", "chatgpt", "deepseek", ...AGENT_PLATFORMS] as const).map((p) => (
               <button
                 key={p}
                 onClick={() => setPlatform(platform === p ? "" : p)}
@@ -544,6 +546,11 @@ export function Conversations({
         <div className={`mx-auto ${hasQuery ? "max-w-3xl" : ""}`}>
           {hasQuery ? (
             <>
+              {indexPending > 0 && !semanticMode && (
+                <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                  {t("reader.indexRebuilding", { n: indexPending })}
+                </div>
+              )}
               {searchLoading && hits.length === 0 && favHits.length === 0 && (
                 <div className="flex items-center justify-center py-20">
                   <div className={`flex flex-col items-center gap-3 ${semanticMode ? "text-violet-400" : "text-stone-400"}`}>

@@ -17,16 +17,18 @@ interface HastRoot {
   children: HastNode[];
 }
 
-// Code/pre subtrees are already tokenized by rehype-highlight into nested
-// <span class="hljs-*"> elements — splicing marks into their text nodes
-// would break that structure, so those subtrees are left untouched.
-const SKIP_TAGS = new Set(["code", "pre"]);
+// Code blocks are walked too. This plugin must run *after* rehype-highlight
+// (see MessageBubble): by then code is tokenized into <span class="hljs-*">
+// elements, and wrapping part of a token's text node in <mark> leaves those
+// spans and their colours intact. Run it first and rehype-highlight would
+// re-tokenize the raw text and drop the marks. A match that spans two tokens
+// (e.g. `foo(`) isn't marked, since matching is per text node.
 
 function hasChildren(node: HastNode): node is HastElement | HastRoot {
   return Array.isArray((node as { children?: HastNode[] }).children);
 }
 
-function splitTextNode(node: HastText, needle: string): HastNode[] | null {
+function splitTextNode(node: HastText, needle: string, inCode: boolean): HastNode[] | null {
   const value = node.value;
   const lower = value.toLowerCase();
   if (!lower.includes(needle)) return null;
@@ -39,7 +41,9 @@ function splitTextNode(node: HastText, needle: string): HastNode[] | null {
     parts.push({
       type: "element",
       tagName: "mark",
-      properties: {},
+      // Flagged so the <mark> renderer can drop its horizontal padding in
+      // code, where it would push the rest of a monospace line out of column.
+      properties: inCode ? { className: ["in-code"] } : {},
       children: [{ type: "text", value: value.slice(idx, idx + needle.length) }],
     });
     cursor = idx + needle.length;
@@ -49,21 +53,20 @@ function splitTextNode(node: HastText, needle: string): HastNode[] | null {
   return parts;
 }
 
-function walk(nodes: HastNode[], needle: string) {
+function walk(nodes: HastNode[], needle: string, inCode = false) {
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     if (node.type === "element") {
       const el = node as HastElement;
-      if (SKIP_TAGS.has(el.tagName)) continue;
-      walk(el.children, needle);
+      walk(el.children, needle, inCode || el.tagName === "code" || el.tagName === "pre");
     } else if (node.type === "text") {
-      const replaced = splitTextNode(node as HastText, needle);
+      const replaced = splitTextNode(node as HastText, needle, inCode);
       if (replaced) {
         nodes.splice(i, 1, ...replaced);
         i += replaced.length - 1;
       }
     } else if (hasChildren(node)) {
-      walk(node.children, needle);
+      walk(node.children, needle, inCode);
     }
   }
 }

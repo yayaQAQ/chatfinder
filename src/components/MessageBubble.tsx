@@ -141,9 +141,12 @@ function getMarkdownComponents(onImageClick: (src: string) => void) {
     );
   },
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  mark({ children }: any) {
+  mark({ children, className }: any) {
+    // Search hits inside code get no horizontal padding so monospace columns
+    // stay aligned (see rehypeHighlightQuery).
+    const pad = className?.includes("in-code") ? "" : "px-0.5";
     return (
-      <mark className="rounded bg-amber-200 px-0.5 not-italic text-stone-900">{children}</mark>
+      <mark className={`rounded bg-amber-200 ${pad} not-italic text-stone-900`}>{children}</mark>
     );
   },
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -271,17 +274,62 @@ function MessageBody({
   );
 }
 
+function useRehypePlugins(highlightQuery?: string) {
+  return useMemo(
+    // unified calls each entry as the attacher and uses its return value as
+    // the transformer — [plugin, options] makes it call rehypeHighlightQuery
+    // itself with `highlightQuery`, instead of us pre-calling it and handing
+    // unified the already-built transformer (which it would then invoke with
+    // no arguments, so `tree` inside it would be undefined).
+    (): PluggableList =>
+      highlightQuery ? [rehypeHighlight, [rehypeHighlightQuery, highlightQuery]] : [rehypeHighlight],
+    [highlightQuery],
+  );
+}
+
+/** Rendered markdown with the bubble's code blocks, images and search marks —
+ * for content shown outside a chat bubble (step details, thinking). */
+export const Markdown = memo(function Markdown({
+  text,
+  highlightQuery,
+  className = "",
+}: {
+  text: string;
+  highlightQuery?: string;
+  className?: string;
+}) {
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const components = useMemo(() => getMarkdownComponents(setLightboxSrc), []);
+  const rehypePlugins = useRehypePlugins(highlightQuery);
+  return (
+    <div className={`message-content ${className}`}>
+      <MessageBody text={text} rendered rehypePlugins={rehypePlugins} components={components} highlightQuery={highlightQuery} />
+      {lightboxSrc && <ImageLightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />}
+    </div>
+  );
+});
+
 function MessageBubbleImpl({
   message,
   platform,
   highlighted = false,
   highlightQuery,
+  lazy = true,
+  showModel = true,
+  footer,
 }: {
   message: MessageRow;
   platform: string;
   highlighted?: boolean;
   /** In-conversation search term — occurrences get wrapped in <mark>. */
   highlightQuery?: string;
+  /** Defer markdown until near the viewport. Off inside a virtual list,
+   * which only mounts what is on screen anyway. */
+  lazy?: boolean;
+  /** Model badge — the reader shows it only where the model changes. */
+  showModel?: boolean;
+  /** Extra controls under the bubble (e.g. copy turn). */
+  footer?: ReactNode;
 }) {
   const { t, lang } = useI18n();
   const isHuman = message.sender === "human";
@@ -301,22 +349,13 @@ function MessageBubbleImpl({
   // hits / jump targets render immediately so their layout is final before
   // scrollIntoView measures it.
   const rootRef = useRef<HTMLDivElement>(null);
-  const rendered = useNearViewport(rootRef, highlighted || !!highlightQuery);
+  const rendered = useNearViewport(rootRef, !lazy || highlighted || !!highlightQuery);
   // Stable reference so ReactMarkdown doesn't treat these as new component
   // types on every re-render — that would remount the DOM and clear any
   // active text selection (e.g. right after setSelection() in the parent).
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const markdownComponents = useMemo(() => getMarkdownComponents(setLightboxSrc), []);
-  const rehypePlugins = useMemo(
-    // unified calls each entry as the attacher and uses its return value as
-    // the transformer — [plugin, options] makes it call rehypeHighlightQuery
-    // itself with `highlightQuery`, instead of us pre-calling it and handing
-    // unified the already-built transformer (which it would then invoke with
-    // no arguments, so `tree` inside it would be undefined).
-    (): PluggableList =>
-      highlightQuery ? [rehypeHighlight, [rehypeHighlightQuery, highlightQuery]] : [rehypeHighlight],
-    [highlightQuery],
-  );
+  const rehypePlugins = useRehypePlugins(highlightQuery);
 
   // CLI-injected local content (slash-command output, hooks, caveats) rides
   // on a "user" turn in the source log but wasn't typed by a person — shown
@@ -347,6 +386,7 @@ function MessageBubbleImpl({
 
   return (
     <div
+      ref={rootRef}
       data-message-id={message.id}
       className={`flex gap-3 rounded-2xl transition-colors duration-700 ${highlighted ? "bg-amber-50 -mx-3 px-3 py-1" : ""} ${isHuman ? "flex-row-reverse" : ""}`}
     >
@@ -389,12 +429,12 @@ function MessageBubbleImpl({
             highlightQuery={highlightQuery}
           />
         </div>
-        {(message.created_at || message.model) && (
+        {(message.created_at || (showModel && message.model) || footer) && (
           <div className={`mt-1.5 flex items-center gap-1.5 text-[11px] text-stone-400 ${isHuman ? "justify-end" : ""}`}>
             {message.created_at && <span>{formatDateTime(message.created_at, lang)}</span>}
             {/* Which model wrote this turn — shown per message because a
                 session can switch models partway through. */}
-            {message.model && (
+            {showModel && message.model && (
               <span
                 title={message.model}
                 className="rounded bg-stone-100 px-1.5 py-0.5 font-medium text-stone-500"
@@ -402,6 +442,7 @@ function MessageBubbleImpl({
                 {modelLabel(message.model)}
               </span>
             )}
+            {footer}
           </div>
         )}
       </div>

@@ -20,6 +20,11 @@ const platformBadge: Record<string, string> = {
   codex:         "bg-sky-100 text-sky-700",
   pi:            "bg-violet-100 text-violet-700",
   "deepseek-harness": "bg-indigo-100 text-indigo-700",
+  opencode: "bg-zinc-200 text-zinc-800",
+  gemini: "bg-cyan-100 text-cyan-700",
+  copilot: "bg-slate-200 text-slate-700",
+  qoder: "bg-lime-100 text-lime-700",
+  antigravity: "bg-teal-100 text-teal-700",
 };
 
 // Unified item shape for keyboard nav

@@ -106,7 +106,7 @@ pub fn list_conversations(
     if trimmed_query.is_empty() {
         let model_sql = model_clause("models", 6);
         let sql = format!(
-            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path
+            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write
              FROM conversations
              WHERE (?1 = '' OR platform = ?1)
                AND (?2 = '' OR DATE(COALESCE(updated_at, created_at, imported_at)) >= ?2)
@@ -134,23 +134,27 @@ pub fn list_conversations(
                 models: split_models(&row.get::<_, String>(8).map_err(|e| e.to_string())?),
                 cwd: row.get(9).map_err(|e| e.to_string())?,
                 source_path: row.get(10).map_err(|e| e.to_string())?,
+                tokens: [row.get(11).map_err(|e| e.to_string())?, row.get(12).map_err(|e| e.to_string())?, row.get(13).map_err(|e| e.to_string())?, row.get(14).map_err(|e| e.to_string())?],
             });
         }
     } else {
-        let fts_query = format!("{}*", trimmed_query.replace('"', " "));
+        let Some(tq) = crate::search::TextQuery::parse(&trimmed_query) else { return Ok(vec![]) };
+        let fts_query = tq.param();
+        let where_text = tq.where_sql(1);
+        let order_text = tq.order_sql();
         let model_sql = model_clause("c.models", 7);
         let sql = format!(
-            "SELECT c.id, c.platform, c.title, c.summary, c.url, c.created_at, c.updated_at, c.message_count, c.models, c.cwd, c.source_path
+            "SELECT c.id, c.platform, c.title, c.summary, c.url, c.created_at, c.updated_at, c.message_count, c.models, c.cwd, c.source_path, c.tokens_in, c.tokens_out, c.tokens_cache_read, c.tokens_cache_write
              FROM search_index si
              JOIN conversations c ON c.id = si.conversation_id
-             WHERE si.text MATCH ?1
+             WHERE {where_text}
                AND (?2 = '' OR c.platform = ?2)
                AND (?3 = '' OR DATE(COALESCE(c.updated_at, c.created_at)) >= ?3)
                AND (?4 = '' OR DATE(COALESCE(c.updated_at, c.created_at)) <= ?4)
                AND (?5 = 0 OR c.message_count >= ?5)
                AND (?6 = 0 OR c.message_count <= ?6)
                AND {model_sql}
-             ORDER BY bm25(search_index) ASC
+             ORDER BY {order_text}
              LIMIT 500"
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -174,6 +178,7 @@ pub fn list_conversations(
                 models: split_models(&row.get::<_, String>(8).map_err(|e| e.to_string())?),
                 cwd: row.get(9).map_err(|e| e.to_string())?,
                 source_path: row.get(10).map_err(|e| e.to_string())?,
+                tokens: [row.get(11).map_err(|e| e.to_string())?, row.get(12).map_err(|e| e.to_string())?, row.get(13).map_err(|e| e.to_string())?, row.get(14).map_err(|e| e.to_string())?],
             });
         }
         let start = offset.max(0) as usize;
@@ -182,6 +187,14 @@ pub fn list_conversations(
     }
 
     Ok(rows_out)
+}
+
+/// How many conversations are still waiting to be (re)indexed after the
+/// search index was upgraded. Search results are incomplete until it is 0.
+#[tauri::command]
+pub fn search_index_pending(state: State<DbState>) -> Result<i64, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(crate::search::pending(&conn))
 }
 
 #[tauri::command]
@@ -228,7 +241,7 @@ pub fn get_conversation(
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let conv = conn
         .query_row(
-            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path FROM conversations WHERE id = ?1",
+            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write FROM conversations WHERE id = ?1",
             params![id],
             |row| {
                 Ok(ConversationSummary {
@@ -243,13 +256,14 @@ pub fn get_conversation(
                     models: split_models(&row.get::<_, String>(8)?),
                 cwd: row.get(9)?,
                 source_path: row.get(10)?,
+                tokens: [row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?],
                 })
             },
         )
         .map_err(|e| e.to_string())?;
 
     let mut stmt = conn
-        .prepare("SELECT id, conversation_id, sender, text, created_at, seq, kind, model FROM messages WHERE conversation_id = ?1 ORDER BY seq ASC")
+        .prepare("SELECT id, conversation_id, sender, text, created_at, seq, kind, model, meta FROM messages WHERE conversation_id = ?1 ORDER BY seq ASC")
         .map_err(|e| e.to_string())?;
     let mut rows = stmt.query(params![id]).map_err(|e| e.to_string())?;
     let mut messages = Vec::new();
@@ -263,6 +277,7 @@ pub fn get_conversation(
             seq: row.get(5).map_err(|e| e.to_string())?,
             kind: row.get(6).map_err(|e| e.to_string())?,
             model: row.get(7).map_err(|e| e.to_string())?,
+            meta: row.get(8).map_err(|e| e.to_string())?,
         });
     }
 
@@ -278,7 +293,7 @@ pub fn list_conversations_by_path(state: State<DbState>, path: String) -> Result
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path
+            "SELECT id, platform, title, summary, url, created_at, updated_at, message_count, models, cwd, source_path, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write
              FROM conversations
              WHERE cwd = ?1 AND cwd != ''
              ORDER BY COALESCE(updated_at, created_at) DESC",
@@ -298,6 +313,7 @@ pub fn list_conversations_by_path(state: State<DbState>, path: String) -> Result
                 models: split_models(&row.get::<_, String>(8)?),
                 cwd: row.get(9)?,
                 source_path: row.get(10)?,
+                tokens: [row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?],
             })
         })
         .map_err(|e| e.to_string())?;
@@ -319,18 +335,21 @@ pub fn search_conversations_by_path(
     if trimmed.is_empty() {
         return Ok(vec![]);
     }
-    let fts_query = format!("{}*", trimmed.replace('"', " "));
+    let Some(tq) = crate::search::TextQuery::parse(trimmed) else { return Ok(vec![]) };
     let mut stmt = conn
-        .prepare(
-            "SELECT si.ref_id, si.conversation_id, si.kind, snippet(search_index, 3, '【', '】', '…', 12),
+        .prepare(&format!(
+            "SELECT si.ref_id, si.conversation_id, si.kind, {},
                     c.title, c.platform, c.updated_at, c.created_at
              FROM search_index si
              JOIN conversations c ON c.id = si.conversation_id
-             WHERE si.text MATCH ?1 AND c.cwd = ?2 AND c.cwd != ''
-             ORDER BY bm25(search_index) ASC LIMIT 400",
-        )
+             WHERE {} AND c.cwd = ?2 AND c.cwd != ''
+             ORDER BY {} LIMIT 400",
+            tq.snippet_sql(12),
+            tq.where_sql(1),
+            tq.order_sql()
+        ))
         .map_err(|e| e.to_string())?;
-    let mut rows = stmt.query(params![fts_query, path]).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query(params![tq.param(), path]).map_err(|e| e.to_string())?;
     let mut hits = Vec::new();
     let mut seen = std::collections::HashSet::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -340,7 +359,7 @@ pub fn search_conversations_by_path(
             ref_id: row.get(0).map_err(|e| e.to_string())?,
             conversation_id,
             kind: row.get(2).map_err(|e| e.to_string())?,
-            snippet: row.get(3).map_err(|e| e.to_string())?,
+            snippet: tq.snippet(row.get(3).map_err(|e| e.to_string())?),
             conversation_title: row.get(4).map_err(|e| e.to_string())?,
             platform: row.get(5).map_err(|e| e.to_string())?,
             updated_at: row.get(6).map_err(|e| e.to_string())?,
@@ -391,13 +410,37 @@ fn delete_batch_dependents(tx: &rusqlite::Transaction, batch_id: &str) -> Result
     Ok(())
 }
 
+/// Removes a conversation and everything hanging off it.
+pub(crate) fn delete_conversation_rows(tx: &rusqlite::Transaction, id: &str) -> Result<(), String> {
+    delete_conversation_dependents(tx, id)?;
+    tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Agent sessions are re-read from disk by every sync; remembering the
+/// deletion keeps them from coming back. A manual import from the scan
+/// dialog clears it again.
+fn exclude_agent_conversations(tx: &rusqlite::Transaction, where_sql: &str, param: &str) -> Result<(), String> {
+    tx.execute(
+        &format!(
+            "INSERT OR IGNORE INTO excluded_conversations (id, excluded_at)
+             SELECT id, ?2 FROM conversations
+             WHERE {where_sql} AND platform IN ({platforms})",
+            platforms = agent_scan::AGENT_PLATFORMS.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(",")
+        ),
+        params![param, chrono::Utc::now().to_rfc3339()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn delete_conversation(state: State<DbState>, id: String) -> Result<(), String> {
     let mut conn = state.0.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    delete_conversation_dependents(&tx, &id)?;
-    tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])
-        .map_err(|e| e.to_string())?;
+    exclude_agent_conversations(&tx, "id = ?1", &id)?;
+    delete_conversation_rows(&tx, &id)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -446,6 +489,7 @@ pub fn delete_import_batch(state: State<DbState>, batch_id: String) -> Result<i6
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
 
+    exclude_agent_conversations(&tx, "import_batch_id = ?1", &batch_id)?;
     delete_batch_dependents(&tx, &batch_id)?;
     tx.execute(
         "DELETE FROM conversations WHERE import_batch_id = ?1",
@@ -526,19 +570,23 @@ pub fn search_all(
         }
     }
 
-    let fts_query = format!("{}*", trimmed.replace('"', " "));
+    let Some(tq) = crate::search::TextQuery::parse(trimmed) else { return Ok(hits) };
+    let fts_query = tq.param();
+    let snippet_sql = tq.snippet_sql(12);
+    let where_text = tq.where_sql(1);
+    let order_text = tq.order_sql();
     // LEFT JOIN messages: si.ref_id is a message id for kind='message' hits and a
     // conversation id for kind='title' hits, so title hits get sender=NULL and are
     // naturally excluded whenever a role filter is active (a title isn't "user
     // input" or "AI output").
     let model_sql = model_clause("c.models", 8);
     let sql = format!(
-        "SELECT si.ref_id, si.conversation_id, si.kind, snippet(search_index, 3, '【', '】', '…', 12),
+        "SELECT si.ref_id, si.conversation_id, si.kind, {snippet_sql},
                 c.title, c.platform, c.updated_at, c.created_at
          FROM search_index si
          JOIN conversations c ON c.id = si.conversation_id
          LEFT JOIN messages m ON m.id = si.ref_id
-         WHERE si.text MATCH ?1
+         WHERE {where_text}
            AND (?2 = '' OR c.platform = ?2)
            AND (?3 = '' OR DATE(COALESCE(c.updated_at, c.created_at)) >= ?3)
            AND (?4 = '' OR DATE(COALESCE(c.updated_at, c.created_at)) <= ?4)
@@ -546,7 +594,7 @@ pub fn search_all(
            AND (?6 = 0 OR c.message_count <= ?6)
            AND (?7 = '' OR m.sender = ?7)
            AND {model_sql}
-         ORDER BY bm25(search_index) ASC LIMIT 400"
+         ORDER BY {order_text} LIMIT 400"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows = match stmt.query(params![fts_query, plat_filter, df, dt, min_msg, max_msg, role_filter, model]) {
@@ -568,7 +616,7 @@ pub fn search_all(
             ref_id: row.get(0).map_err(|e| e.to_string())?,
             conversation_id,
             kind: row.get(2).map_err(|e| e.to_string())?,
-            snippet: row.get(3).map_err(|e| e.to_string())?,
+            snippet: tq.snippet(row.get(3).map_err(|e| e.to_string())?),
             conversation_title: row.get(4).map_err(|e| e.to_string())?,
             platform: row.get(5).map_err(|e| e.to_string())?,
             updated_at: row.get(6).map_err(|e| e.to_string())?,
@@ -1186,13 +1234,36 @@ const LINUX_TERMINALS: &[(&str, bool)] = &[
     ("xterm", false),
 ];
 
+/// macOS terminals offered only when their app bundle is installed:
+/// `(option value, label, bundle name)`.
+const MAC_EXTRA_TERMINALS: &[(&str, &str, &str)] = &[
+    ("ghostty", "Ghostty", "Ghostty"),
+    ("wezterm", "WezTerm", "WezTerm"),
+    ("kitty", "kitty", "kitty"),
+    ("warp", "Warp", "Warp"),
+    ("alacritty", "Alacritty", "Alacritty"),
+];
+
+fn mac_app_installed(bundle: &str) -> bool {
+    let app = format!("{bundle}.app");
+    let mut roots = vec![std::path::PathBuf::from("/Applications")];
+    roots.extend(dirs::home_dir().map(|h| h.join("Applications")));
+    roots.iter().any(|r| r.join(&app).is_dir())
+}
+
 fn terminal_options() -> Vec<TerminalOption> {
     if cfg!(target_os = "macos") {
-        return vec![
+        let mut out = vec![
             opt("terminal", "Terminal.app", "window"),
             opt("iterm2", "iTerm2", "window"),
             opt("iterm2_tab", "iTerm2", "tab"),
         ];
+        for (value, label, bundle) in MAC_EXTRA_TERMINALS {
+            if mac_app_installed(bundle) {
+                out.push(opt(value, label, "window"));
+            }
+        }
+        return out;
     }
     if cfg!(target_os = "windows") {
         let mut out = Vec::new();
@@ -1364,6 +1435,88 @@ pub fn launch_resume_terminal(
     }
 }
 
+/// A resume command for one conversation, as the reader shows it: `cmd` is
+/// what `launch_resume_terminal` runs (with `cwd` applied by the terminal),
+/// `full` the same with the `cd` spelled out, for pasting into a shell.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ResumeCommand {
+    pub cmd: String,
+    pub cwd: Option<String>,
+    pub full: String,
+}
+
+const PROXY_VARS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
+
+/// Build the command that reopens a session in its agent's CLI, written in
+/// `shell` ("posix" | "powershell" | "cmd"). `extra_args` are the user's
+/// per-agent flags from the terminal settings; `fork` starts a new Claude Code
+/// session branched off this one instead of continuing it. None when the
+/// platform has no resume command.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_resume_command(
+    platform: &str,
+    id: &str,
+    source_path: &str,
+    cwd: &str,
+    proxy: &str,
+    extra_args: &str,
+    shell: &str,
+    fork: bool,
+) -> Option<ResumeCommand> {
+    let (_, base) = crate::agents_more::resume_command(platform, id, source_path, fork)?;
+    let proxy = proxy.trim();
+    let prefix = if proxy.is_empty() {
+        String::new()
+    } else if shell == "powershell" {
+        PROXY_VARS.iter().map(|v| format!("$env:{v}='{}'; ", proxy.replace('\'', "''"))).collect()
+    } else if shell == "cmd" {
+        PROXY_VARS.iter().map(|v| format!("set \"{v}={proxy}\" && ")).collect()
+    } else {
+        format!("{} ", PROXY_VARS.iter().map(|v| format!("{v}={proxy}")).collect::<Vec<_>>().join(" "))
+    };
+    let extra = extra_args.trim();
+    let cmd = if extra.is_empty() { format!("{prefix}{base}") } else { format!("{prefix}{base} {extra}") };
+    let cwd = Some(cwd.trim()).filter(|c| !c.is_empty()).map(String::from);
+    let full = match cwd.as_deref() {
+        None => cmd.clone(),
+        Some(d) if shell == "powershell" => format!("cd '{}'; {cmd}", d.replace('\'', "''")),
+        Some(d) if shell == "cmd" => format!("cd /d \"{d}\" && {cmd}"),
+        Some(d) => format!("cd '{}' && {cmd}", d.replace('\'', r"'\''")),
+    };
+    Some(ResumeCommand { cmd, cwd, full })
+}
+
+/// The resume command for conversation `id`, built from the stored session
+/// and the terminal settings (proxy, per-agent extra args, shell dialect).
+/// `fork` = Claude Code's `--fork-session`. Null when it can't be resumed.
+#[tauri::command]
+pub fn resume_command(state: State<DbState>, id: String, fork: Option<bool>) -> Result<Option<ResumeCommand>, String> {
+    let (platform, source_path, cwd, proxy, extra) = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT platform, source_path, cwd, summary FROM conversations WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+        let Some((platform, source_path, cwd, summary)) = row else { return Ok(None) };
+        let setting = |key: &str| -> String {
+            conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).unwrap_or_default()
+        };
+        let extra = match platform.as_str() {
+            "claude-code" => setting("claude_code_args"),
+            "codex" => setting("codex_args"),
+            _ => String::new(),
+        };
+        // Rows imported before the cwd column existed keep it in `summary`.
+        let cwd = if cwd.is_empty() && summary.starts_with('/') { summary } else { cwd };
+        (platform, source_path, cwd, setting("resume_proxy"), extra)
+    };
+    let shell = shell_dialect(&resolve_terminal(&state, &terminal_options()));
+    Ok(build_resume_command(&platform, &id, &source_path, &cwd, &proxy, &extra, shell, fork.unwrap_or(false)))
+}
+
 // Unused on Windows, which quotes via raw_arg / native argv instead.
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn shell_escape_single(s: &str) -> String {
@@ -1380,11 +1533,141 @@ fn launch_macos(preferred: &str, command: &str, cwd: Option<&str>) -> Result<(),
         Some(dir) => format!("cd {} && {command}", shell_escape_single(dir)),
         None => command.to_string(),
     };
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
     match preferred {
         "iterm2_tab" => launch_iterm(&full_cmd, true),
         "iterm2" | "iterm" => launch_iterm(&full_cmd, false),
+        // The rest take the directory as its own argument, so it is never
+        // re-parsed by a shell.
+        "ghostty" => launch_open("Ghostty", &ghostty_args(command, cwd)),
+        "wezterm" => launch_open("WezTerm", &wezterm_args(command, cwd, &shell)),
+        "kitty" => launch_open("kitty", &kitty_args(command, cwd, &shell)),
+        "alacritty" => launch_open("Alacritty", &alacritty_args(command, cwd, &shell)),
+        "warp" => launch_warp(command, cwd),
         _ => launch_macos_terminal(&full_cmd),
     }
+}
+
+/// Run the command in a login shell (a GUI-launched app has a minimal PATH,
+/// so the agent's binary is often only found through the user's profile) and
+/// keep that shell open after the agent exits, as Terminal.app does.
+#[cfg(any(target_os = "macos", test))]
+fn mac_inner(command: &str, shell: &str) -> Vec<String> {
+    vec![shell.to_string(), "-l".into(), "-c".into(), format!("{command}; exec {shell} -l")]
+}
+
+/// `open -na Ghostty --args …`. Ghostty starts its shell through
+/// `/usr/bin/login`, which mangles a multi-word `-e` argv, so the command is
+/// typed into the new shell as startup input (`--input=raw:…`) instead.
+#[cfg(any(target_os = "macos", test))]
+fn ghostty_args(command: &str, cwd: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> =
+        vec!["-na".into(), "Ghostty".into(), "--args".into(), "--quit-after-last-window-closed=true".into()];
+    if let Some(dir) = cwd {
+        args.push(format!("--working-directory={dir}"));
+    }
+    let mut input = String::from("raw:");
+    for ch in command.chars() {
+        match ch {
+            '\\' => input.push_str("\\\\"),
+            '\n' => input.push_str("\\n"),
+            '\r' => input.push_str("\\r"),
+            c => input.push(c),
+        }
+    }
+    input.push_str("\\n");
+    args.push(format!("--input={input}"));
+    args
+}
+
+/// `open -na WezTerm --args start --cwd <dir> -- <shell> -l -c …`
+#[cfg(any(target_os = "macos", test))]
+fn wezterm_args(command: &str, cwd: Option<&str>, shell: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-na".into(), "WezTerm".into(), "--args".into(), "start".into()];
+    if let Some(dir) = cwd {
+        args.extend(["--cwd".into(), dir.to_string()]);
+    }
+    args.push("--".into());
+    args.extend(mac_inner(command, shell));
+    args
+}
+
+/// `open -na kitty --args --directory <dir> <shell> -l -c …`
+#[cfg(any(target_os = "macos", test))]
+fn kitty_args(command: &str, cwd: Option<&str>, shell: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-na".into(), "kitty".into(), "--args".into()];
+    if let Some(dir) = cwd {
+        args.extend(["--directory".into(), dir.to_string()]);
+    }
+    args.extend(mac_inner(command, shell));
+    args
+}
+
+/// `open -na Alacritty --args --working-directory <dir> -e <shell> -l -c …`
+#[cfg(any(target_os = "macos", test))]
+fn alacritty_args(command: &str, cwd: Option<&str>, shell: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-na".into(), "Alacritty".into(), "--args".into()];
+    if let Some(dir) = cwd {
+        args.extend(["--working-directory".into(), dir.to_string()]);
+    }
+    args.push("-e".into());
+    args.extend(mac_inner(command, shell));
+    args
+}
+
+/// Warp has no "run this command" flag; it opens a new tab on a path, and a
+/// path to an executable script runs it. The script deletes itself first.
+#[cfg(any(target_os = "macos", test))]
+fn warp_script(command: &str) -> String {
+    format!("#!/bin/sh\nrm -- \"$0\"\nexec env {command}\n")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn warp_url(script: &str) -> String {
+    let mut out = String::from("warp://action/new_tab?path=");
+    for b in script.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn launch_open(app: &str, args: &[String]) -> Result<(), String> {
+    if std::env::var("APP_SANDBOX_CONTAINER_ID").is_ok() {
+        return Err("Terminal launch blocked in App Sandbox".to_string());
+    }
+    let status = std::process::Command::new("open")
+        .args(args)
+        .status()
+        .map_err(|e| format!("Failed to launch {app}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Failed to launch {app}. Make sure it is installed."))
+    }
+}
+
+/// The tab opens in the script's folder, so the script is written into the
+/// session's working directory (or the home folder when there is none).
+#[cfg(target_os = "macos")]
+fn launch_warp(command: &str, cwd: Option<&str>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var("APP_SANDBOX_CONTAINER_ID").is_ok() {
+        return Err("Terminal launch blocked in App Sandbox".to_string());
+    }
+    let dir = match cwd {
+        Some(d) => std::path::PathBuf::from(d),
+        None => dirs::home_dir().ok_or("No home directory")?,
+    };
+    let script = dir.join(format!(".chatfinder-resume-{}.sh", Uuid::new_v4()));
+    std::fs::write(&script, warp_script(command)).map_err(|e| format!("Failed to write Warp launch script: {e}"))?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    let url = warp_url(&script.to_string_lossy());
+    launch_open("Warp", &["-a".to_string(), "Warp".to_string(), url])
 }
 
 #[cfg(target_os = "macos")]
@@ -1649,9 +1932,8 @@ pub async fn import_agent_sessions(
 
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<DbState>();
-        let mut conn = state.0.lock().map_err(|e| e.to_string())?;
         agent_scan::import_agent_sessions(
-            &mut conn,
+            &state.0,
             &tools,
             &overrides,
             &batch_id,
@@ -1660,6 +1942,7 @@ pub async fn import_agent_sessions(
                     .send(ImportProgress { current, total, phase: phase.to_string() })
                     .ok();
             }),
+            true,
         )
     })
     .await
@@ -1756,7 +2039,7 @@ mod path_search_tests {
         )
         .unwrap();
 
-        let fts_query = "database*";
+        let fts_query = "\"database\"";
         let path = "/Users/dev/proj";
         let mut stmt = conn
             .prepare(
@@ -1973,5 +2256,47 @@ mod model_filter_tests {
         );
 
         let _ = std::fs::remove_file(&db_path);
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    #[test]
+    fn resume_command_per_shell_with_proxy_args_and_fork() {
+        let r = build_resume_command("claude-code", "cc:abc", "", "/w/my proj", "http://p:1", "--verbose", "posix", true).unwrap();
+        assert_eq!(r.cmd, "HTTPS_PROXY=http://p:1 HTTP_PROXY=http://p:1 ALL_PROXY=http://p:1 claude --resume abc --fork-session --verbose");
+        assert_eq!(r.cwd.as_deref(), Some("/w/my proj"));
+        assert_eq!(r.full, format!("cd '/w/my proj' && {}", r.cmd));
+
+        let r = build_resume_command("gemini", "gemini:s1", "", "C:\\w", "", "", "powershell", true).unwrap();
+        assert_eq!((r.cmd.as_str(), r.full.as_str()), ("gemini --resume s1", "cd 'C:\\w'; gemini --resume s1"));
+
+        let r = build_resume_command("opencode", "opencode:ses_1", "", "", "http://p", "", "cmd", false).unwrap();
+        assert!(r.cmd.starts_with("set \"HTTPS_PROXY=http://p\" && "));
+        assert!(r.cmd.ends_with("opencode -s ses_1"));
+        assert_eq!((r.cwd, r.full.clone()), (None, r.cmd.clone()));
+
+        assert_eq!(build_resume_command("pi", "pi:x", "", "/w", "", "", "posix", false), None);
+        assert_eq!(build_resume_command("claude", "x", "", "", "", "", "posix", false), None);
+    }
+
+    #[test]
+    fn mac_terminal_invocations() {
+        let cmd = "claude --resume abc-123";
+        assert_eq!(
+            ghostty_args(cmd, Some("/tmp/p dir")),
+            vec!["-na", "Ghostty", "--args", "--quit-after-last-window-closed=true", "--working-directory=/tmp/p dir", "--input=raw:claude --resume abc-123\\n"]
+        );
+        assert_eq!(ghostty_args("a\\b\nc", None).last().unwrap(), "--input=raw:a\\\\b\\nc\\n");
+        let inner = ["/bin/zsh", "-l", "-c", "claude --resume abc-123; exec /bin/zsh -l"];
+        let with = |head: &[&str], tail: &[&str]| -> Vec<String> { head.iter().chain(tail).map(|s| s.to_string()).collect() };
+        assert_eq!(wezterm_args(cmd, Some("/tmp/p"), "/bin/zsh"), with(&["-na", "WezTerm", "--args", "start", "--cwd", "/tmp/p", "--"], &inner));
+        assert_eq!(wezterm_args(cmd, None, "/bin/zsh"), with(&["-na", "WezTerm", "--args", "start", "--"], &inner));
+        assert_eq!(kitty_args(cmd, Some("/tmp/p"), "/bin/zsh"), with(&["-na", "kitty", "--args", "--directory", "/tmp/p"], &inner));
+        assert_eq!(alacritty_args(cmd, Some("/tmp/p"), "/bin/zsh"), with(&["-na", "Alacritty", "--args", "--working-directory", "/tmp/p", "-e"], &inner));
+        assert_eq!(warp_script("HTTPS_PROXY=x claude --resume a"), "#!/bin/sh\nrm -- \"$0\"\nexec env HTTPS_PROXY=x claude --resume a\n");
+        assert_eq!(warp_url("/tmp/my dir/.s.sh"), "warp://action/new_tab?path=/tmp/my%20dir/.s.sh");
     }
 }

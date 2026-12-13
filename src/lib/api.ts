@@ -2,7 +2,9 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 
 export interface ConversationSummary {
   id: string;
-  platform: "claude" | "chatgpt" | "deepseek" | "claude-code" | "codex" | "pi" | "deepseek-harness";
+  platform:
+    | "claude" | "chatgpt" | "deepseek" | "claude-code" | "codex" | "pi" | "deepseek-harness"
+    | "opencode" | "gemini" | "copilot" | "qoder" | "antigravity";
   title: string;
   summary: string;
   url: string | null;
@@ -13,6 +15,10 @@ export interface ConversationSummary {
   models: string[];
   /** File this conversation was imported from (session transcript or export ZIP); "" if not yet recorded. */
   source_path: string;
+  /** Working directory, for agent sessions; "" otherwise. */
+  cwd: string;
+  /** Token totals logged by the agent: [input, output, cache read, cache write]. */
+  tokens: [number, number, number, number];
 }
 
 export interface MessageRow {
@@ -24,6 +30,8 @@ export interface MessageRow {
   seq: number;
   kind: string; // "text" | "tool_use" | "tool_result" | "thinking"
   model: string | null; // model that produced this message (assistant turns only)
+  /** JSON side data for agent messages — see `MessageMeta` in lib/turns.ts. */
+  meta: string | null;
 }
 
 export interface TagRow {
@@ -94,6 +102,20 @@ export interface McpStatus {
   last_error: string | null;
 }
 
+/** How long one coding agent keeps its own transcripts before pruning them. */
+export interface AgentRetention {
+  tool: string;
+  label: string;
+  /** "configurable" — editable here; "keeps_forever" — never prunes by age;
+   *  "unknown" — the agent documents no cleanup setting. */
+  policy: "configurable" | "keeps_forever" | "unknown";
+  default_days: number | null;
+  configured_days: number | null;
+  config_path: string | null;
+  readable: boolean;
+  error: string | null;
+}
+
 export interface AutoSyncStatus {
   enabled: boolean;
   interval_minutes: number;
@@ -139,7 +161,7 @@ export interface EmbedConfig {
 }
 
 export interface AgentSource {
-  tool: string;          // "claude-code" | "codex" | "pi" | "deepseek-harness"
+  tool: string;          // "claude-code" | "codex" | "pi" | "deepseek-harness" | "opencode" | "gemini" | "copilot" | "qoder" | "antigravity"
   label: string;         // "Claude Code" | "Codex" | "Pi Desktop" | "DeepSeek Harness"
   dir: string;           // absolute directory scanned (empty if unresolvable)
   session_count: number;
@@ -185,6 +207,14 @@ export interface TerminalEnv {
   options: TerminalOption[];
 }
 
+/** Resume command for one conversation (see `api.resumeCommand`). `cmd` goes to
+ *  `launchResumeTerminal(cmd, cwd)`; `full` has the `cd` prepended, for copying. */
+export interface ResumeCommand {
+  cmd: string;
+  cwd: string | null;
+  full: string;
+}
+
 export const api = {
   importZip: (zipPath: string, onProgress: (p: ImportProgress) => void) => {
     const channel = new Channel<ImportProgress>();
@@ -216,6 +246,8 @@ export const api = {
       offset,
     }),
   countConversations: () => invoke<number>("count_conversations"),
+  /** Conversations still queued for the search index rebuild after an upgrade. */
+  searchIndexPending: () => invoke<number>("search_index_pending"),
   listModels: () => invoke<ModelRow[]>("list_models"),
   getConversation: (id: string) =>
     invoke<[ConversationSummary, MessageRow[]]>("get_conversation", { id }),
@@ -292,12 +324,22 @@ export const api = {
   launchResumeTerminal: (command: string, cwd?: string) =>
     invoke<void>("launch_resume_terminal", { command, cwd }),
   terminalEnv: () => invoke<TerminalEnv>("terminal_env"),
+  /** Command that reopens conversation `id` in its agent's CLI, built from the
+   *  terminal settings (proxy, extra args, shell); null when it can't be resumed.
+   *  `fork` = Claude Code `--fork-session` (new session branched off this one). */
+  resumeCommand: (id: string, fork = false) =>
+    invoke<ResumeCommand | null>("resume_command", { id, fork }),
   revealDataDir: () => invoke<string>("reveal_data_dir"),
   revealConversationSource: (id: string) => invoke<string>("reveal_conversation_source", { id }),
   autoSyncStatus: () => invoke<AutoSyncStatus>("autosync_status"),
   autoSyncSetEnabled: (enabled: boolean) => invoke<AutoSyncStatus>("autosync_set_enabled", { enabled }),
   autoSyncSetInterval: (minutes: number) => invoke<AutoSyncStatus>("autosync_set_interval", { minutes }),
   autoSyncRunNow: () => invoke<AutoSyncStatus>("autosync_run_now"),
+  retentionStatus: (claudePath?: string) =>
+    invoke<AgentRetention[]>("retention_status", { claudePath }),
+  /** `days: null` removes the key so Claude Code falls back to its default. */
+  retentionSetClaudeDays: (days: number | null, allowShorter: boolean, claudePath?: string) =>
+    invoke<AgentRetention>("retention_set_claude_days", { days, allowShorter, claudePath }),
   mcpStatus: () => invoke<McpStatus>("mcp_status"),
   mcpSetEnabled: (enabled: boolean) => invoke<McpStatus>("mcp_set_enabled", { enabled }),
   mcpSetPort: (port: number) => invoke<McpStatus>("mcp_set_port", { port }),

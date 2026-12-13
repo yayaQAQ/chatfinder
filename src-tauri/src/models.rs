@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NormalizedMessage {
     pub id: String,
     pub sender: String, // "human" | "assistant" | "meta" (CLI-injected local content, not human-typed)
@@ -11,9 +11,24 @@ pub struct NormalizedMessage {
     /// (e.g. "claude-opus-5", "gpt-5.6-sol"). None for human turns and for
     /// exports that don't record it.
     pub model: Option<String>,
+    /// Structured side data as a JSON object, for agent sessions. Tool calls
+    /// carry `{tool, input, callId}`, tool results `{callId, isError}`, and
+    /// CLI events (compaction, interruption) `{event}`. The rendered `text`
+    /// stays the searchable fallback; the reader uses this to group steps,
+    /// pair calls with results, and draw diffs.
+    pub meta: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+/// Token totals for a session, as reported by the agent's own log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct NormalizedConversation {
     pub id: String,
     pub platform: String, // "claude" | "chatgpt"
@@ -29,6 +44,7 @@ pub struct NormalizedConversation {
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
     pub messages: Vec<NormalizedMessage>,
+    pub usage: TokenUsage,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -50,6 +66,9 @@ pub struct ConversationSummary {
     /// File this conversation was imported from. Empty for rows imported
     /// before the column existed, until the source is scanned again.
     pub source_path: String,
+    /// Token totals the agent logged for the session: [input, output,
+    /// cache read, cache write]. All zero when the source doesn't record them.
+    pub tokens: [i64; 4],
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -62,6 +81,7 @@ pub struct MessageRow {
     pub seq: i64,
     pub kind: String,
     pub model: Option<String>,
+    pub meta: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]

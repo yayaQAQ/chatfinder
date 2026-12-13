@@ -112,9 +112,14 @@ fn sync_once(app: &AppHandle) -> Result<String, String> {
 
     let batch_id = uuid::Uuid::new_v4().to_string();
     let db: State<DbState> = app.state();
-    let mut conn = db.0.lock().map_err(|e| e.to_string())?;
-    let overrides = dir_overrides(&conn);
-    let summary = crate::agent_scan::import_agent_sessions(&mut conn, &[], &overrides, &batch_id, None)?;
+    // The importer takes the lock itself, only around reading fingerprints and
+    // writing results — parsing runs unlocked so the UI isn't frozen meanwhile.
+    let overrides = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        dir_overrides(&conn)
+    };
+    let summary = crate::agent_scan::import_agent_sessions(&db.0, &[], &overrides, &batch_id, None, false)?;
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     let line = format!(
         "added {}, updated {}, skipped {}",

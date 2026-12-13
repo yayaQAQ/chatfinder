@@ -111,3 +111,16 @@ function nodeToMarkdown(node: Node): string {
       return childMarkdown(el);
   }
 }
+
+// In-conversation search matches against what the user actually sees, not the
+// raw markdown source: otherwise "foo bar" misses `foo **bar**` while "**" or
+// a link's URL "matches" text that isn't on screen. This is a cheap
+// approximation of the rendered text — not a full markdown parse.
+export function markdownToSearchText(md: string): string {
+  return md
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "") // images (incl. base64 data URIs)
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1") // links → their label
+    .replace(/<\/?pasted_content(?: id="[^"]*")?>/g, "")
+    .replace(/^ {0,3}(?:#{1,6}\s+|>\s?|```.*$)/gm, "") // headings, quotes, fences
+    .replace(/\*\*|__|~~|`/g, "");
+}

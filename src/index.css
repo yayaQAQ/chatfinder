@@ -139,3 +139,10 @@ body {
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 .animate-palette-in { animation: palette-in 0.18s cubic-bezier(0.16, 1, 0.3, 1); }
+
+/* The search hit the reader is currently on, among all highlighted ones. */
+mark.current-hit {
+  background-color: #fb923c !important;
+  color: #fff !important;
+  box-shadow: 0 0 0 2px #fdba74;
+}

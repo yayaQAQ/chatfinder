@@ -644,43 +644,23 @@ fn tool_list_conversations(conn: &Connection, args: &Value) -> Result<Value, Str
     }))
 }
 
-/// Builds a `…before【match】after…` window around the first occurrence, mirroring
-/// what FTS5's `snippet()` produces so both search modes read the same.
-fn make_snippet(text: &str, needle: &str, radius: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let lower_text = text.to_lowercase();
-    let lower_needle = needle.to_lowercase();
-    let pos = lower_text
-        .find(&lower_needle)
-        .map(|b| lower_text[..b].chars().count())
-        .unwrap_or(0)
-        .min(chars.len());
-    let n_len = needle.chars().count().min(chars.len() - pos);
-    let start = pos.saturating_sub(radius);
-    let end = (pos + n_len + radius).min(chars.len());
-    let take = |r: std::ops::Range<usize>| -> String { chars[r].iter().collect() };
-    format!(
-        "{}{}【{}】{}{}",
-        if start > 0 { "…" } else { "" },
-        take(start..pos),
-        take(pos..pos + n_len),
-        take(pos + n_len..end),
-        if end < chars.len() { "…" } else { "" },
-    )
-}
+use crate::search::{escape_like, make_snippet, TextQuery};
 
-fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+/// True when the first 【highlighted】 term in a snippet is not glued to
+/// letters or digits on either side. Only ASCII word characters count as
+/// glue — CJK has no spaces between words, so any CJK hit is "whole".
+fn highlight_is_whole_word(snippet: &str) -> bool {
+    let (Some(open), Some(close)) = (snippet.find('\u{3010}'), snippet.find('\u{3011}')) else {
+        return true;
+    };
+    let glued = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let term = &snippet[open + '\u{3010}'.len_utf8()..close.max(open + '\u{3010}'.len_utf8())];
+    let before = snippet[..open].chars().next_back();
+    let after = snippet[close + '\u{3011}'.len_utf8()..].chars().next();
+    let first = term.chars().next();
+    let last = term.chars().next_back();
+    !(glued(before) && glued(first)) && !(glued(after) && glued(last))
 }
-
-/// True when the query is one unbroken run of CJK. FTS5's default `unicode61`
-/// tokenizer does not segment Chinese, so such a run becomes a single token and
-/// only prefix matches can ever hit — "方案" cannot find "重构方案". Those
-/// queries go straight to a substring scan instead of quietly returning nothing.
-fn is_cjk_query(q: &str) -> bool {
-    q.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
-}
-
 
 /// True when the marked term sits inside a long unbroken run of base64-ish
 /// characters — a match inside an encoded blob rather than in prose.
@@ -835,30 +815,6 @@ fn search_substring(
     Ok(hits)
 }
 
-/// Whole-word match first, prefix match only if that finds nothing.
-///
-/// The app's own search always appends `*`, which is right for a search box
-/// where someone is still typing. Here it is wrong: an agent sends complete
-/// words, and on this data a prefix query for a short acronym also matches
-/// fragments of base64 blobs that happen to start with the same letters, which
-/// bm25 then ranks above real prose. Returns whether the prefix form was used.
-fn search_fts_with_fallback(
-    conn: &Connection,
-    query: &str,
-    f: &Filters,
-    extra_sql: &[String],
-    extra_params: &[SqlValue],
-    limit: i64,
-) -> Result<(Vec<Value>, bool), String> {
-    let cleaned = query.replace('"', " ");
-    let exact = search_fts(conn, &cleaned, f, extra_sql, extra_params, limit)?;
-    if !exact.is_empty() {
-        return Ok((exact, false));
-    }
-    let prefixed = search_fts(conn, &format!("{cleaned}*"), f, extra_sql, extra_params, limit)?;
-    Ok((prefixed, true))
-}
-
 fn tool_search(conn: &Connection, args: &Value) -> Result<Value, String> {
     let query = arg_str(args, "query").ok_or("`query` is required")?;
     let limit = clamp(arg_i64(args, "limit").unwrap_or(20), 1, 100);
@@ -880,34 +836,34 @@ fn tool_search(conn: &Connection, args: &Value) -> Result<Value, String> {
     let mut mode_used = requested.clone();
     let mut notes: Vec<String> = Vec::new();
 
-    let hits = match requested.as_str() {
-        "substring" => search_substring(conn, &query, &f, &extra_sql, &extra_params, limit)?,
-        "fts" => search_fts_with_fallback(conn, &query, &f, &extra_sql, &extra_params, limit)?.0,
-        _ => {
-            if is_cjk_query(&query) {
+    let tq = TextQuery::parse(&query);
+    let hits = match (requested.as_str(), &tq) {
+        ("substring", _) | (_, None) => search_substring(conn, &query, &f, &extra_sql, &extra_params, limit)?,
+        ("fts", Some(TextQuery::Match(q))) => search_fts(conn, q, &f, &extra_sql, &extra_params, limit)?,
+        (_, Some(TextQuery::Like { .. })) => {
+            mode_used = "substring".into();
+            notes.push("A term is shorter than three characters, below what the index covers; a substring scan was used.".into());
+            search_substring(conn, &query, &f, &extra_sql, &extra_params, limit)?
+        }
+        (_, Some(TextQuery::Match(q))) => {
+            let hits = search_fts(conn, q, &f, &extra_sql, &extra_params, limit)?;
+            if hits.is_empty() {
+                notes.push("Full-text search found nothing; fell back to substring.".into());
                 mode_used = "substring".into();
-                notes.push(
-                    "Chinese query: FTS5 cannot segment CJK, so a substring scan was used instead."
-                        .to_string(),
-                );
                 search_substring(conn, &query, &f, &extra_sql, &extra_params, limit)?
             } else {
-                // A query carrying FTS5 operators can fail to parse; that is a
-                // reason to fall back, not to hand the agent a syntax error.
-                match search_fts_with_fallback(conn, &query, &f, &extra_sql, &extra_params, limit) {
-                    Ok((hits, prefixed)) if !hits.is_empty() => {
-                        mode_used = if prefixed { "fts_prefix".into() } else { "fts".into() };
-                        hits
-                    }
-                    other => {
-                        if other.is_err() {
-                            notes.push("Full-text query could not be parsed; fell back to substring.".into());
-                        } else {
-                            notes.push("Full-text search found nothing; fell back to substring.".into());
-                        }
-                        mode_used = "substring".into();
-                        search_substring(conn, &query, &f, &extra_sql, &extra_params, limit)?
-                    }
+                // The index matches substrings, so "cargo" also hits
+                // "cargotown". An agent sends whole words: when any hit is a
+                // whole-word match, the partial ones are noise.
+                let (whole, partial): (Vec<Value>, Vec<Value>) = hits
+                    .into_iter()
+                    .partition(|h| h["snippet"].as_str().is_some_and(highlight_is_whole_word));
+                if whole.is_empty() {
+                    mode_used = "fts_prefix".into();
+                    partial
+                } else {
+                    mode_used = "fts".into();
+                    whole
                 }
             }
         }
@@ -936,6 +892,9 @@ fn tool_search(conn: &Connection, args: &Value) -> Result<Value, String> {
 /// bare uuid, a full path to the transcript, and the stored id all resolve.
 ///
 /// Returns every candidate: a prefix can legitimately match more than one.
+/// Stored-id prefixes of agent sessions, one per agent platform.
+const ID_PREFIXES: [&str; 9] = ["cc:", "codex:", "pi:", "dsh:", "opencode:", "gemini:", "copilot:", "qoder:", "agy:"];
+
 fn resolve_conversation_ids(conn: &Connection, input: &str) -> Result<Vec<String>, String> {
     let raw = input.trim();
     if raw.is_empty() {
@@ -956,7 +915,7 @@ fn resolve_conversation_ids(conn: &Connection, input: &str) -> Result<Vec<String
     if exists(candidate) {
         return Ok(vec![candidate.to_string()]);
     }
-    for prefix in ["cc:", "codex:", "pi:", "dsh:"] {
+    for prefix in ID_PREFIXES {
         let prefixed = format!("{prefix}{candidate}");
         if exists(&prefixed) {
             return Ok(vec![prefixed]);
@@ -966,13 +925,13 @@ fn resolve_conversation_ids(conn: &Connection, input: &str) -> Result<Vec<String
     // Nothing matched outright — fall back to a prefix search, which covers the
     // shortened ids that show up in logs and terminal output.
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id FROM conversations
-             WHERE id = ?1 OR id LIKE 'cc:' || ?1 || '%' OR id LIKE 'codex:' || ?1 || '%'
-                OR id LIKE 'pi:' || ?1 || '%' OR id LIKE 'dsh:' || ?1 || '%'
+             WHERE id = ?1 OR {}
                 OR id LIKE ?1 || '%'
              ORDER BY id LIMIT 10",
-        )
+            ID_PREFIXES.iter().map(|p| format!("id LIKE '{p}' || ?1 || '%'")).collect::<Vec<_>>().join(" OR ")
+        ))
         .map_err(|e| e.to_string())?;
     let ids: Vec<String> = stmt
         .query_map([candidate], |r| r.get(0))
@@ -999,29 +958,23 @@ fn resolve_one(conn: &Connection, input: &str) -> Result<String, String> {
 }
 
 /// The session id an agent would recognise, plus the command that reopens it.
-fn session_fields(id: &str, platform: &str, cwd: &str) -> (Option<String>, Option<String>) {
-    let Some(session_id) = (match platform {
-        "claude-code" => id.strip_prefix("cc:"),
-        "codex" => id.strip_prefix("codex:"),
-        // Pi Desktop sessions have an id but live in the desktop app, with no
-        // CLI command that reopens them.
-        "pi" => return (id.strip_prefix("pi:").map(String::from), None),
-        // DeepSeek Harness resumes through whichever profile the user boots
-        // (`dsh <profile> --resume`), which isn't recorded with the session.
-        "deepseek-harness" => return (id.strip_prefix("dsh:").map(String::from), None),
-        // ZIP-imported web chats have no session and cannot be resumed.
-        _ => None,
-    }) else {
-        return (None, None);
-    };
-    let command = match platform {
-        "claude-code" => format!("claude --resume {session_id}"),
-        _ => format!("codex resume {session_id}"),
-    };
-    // The working directory matters: resuming elsewhere gives the session a
-    // different project context than it ran in.
-    let command = if cwd.is_empty() { command } else { format!("cd {cwd} && {command}") };
-    (Some(session_id.to_string()), Some(command))
+fn session_fields(id: &str, platform: &str, cwd: &str, source_path: &str) -> (Option<String>, Option<String>) {
+    if let Some((session_id, command)) = crate::agents_more::resume_command(platform, id, source_path, false) {
+        // The working directory matters: resuming elsewhere gives the session a
+        // different project context than it ran in.
+        let command = if cwd.is_empty() { command } else { format!("cd {cwd} && {command}") };
+        return (Some(session_id), Some(command));
+    }
+    // Pi Desktop sessions have an id but live in the desktop app, with no CLI
+    // command that reopens them; DeepSeek Harness resumes through whichever
+    // profile the user boots (`dsh <profile> --resume`), which isn't recorded
+    // with the session; Antigravity desktop/IDE conversations can't be
+    // reopened from the CLI. ZIP-imported web chats have no session at all.
+    let session_id = ID_PREFIXES
+        .iter()
+        .find_map(|p| id.strip_prefix(p))
+        .filter(|_| crate::agent_scan::AGENT_PLATFORMS.contains(&platform));
+    (session_id.map(String::from), None)
 }
 
 fn conversation_header(conn: &Connection, id: &str) -> Result<Value, String> {
@@ -1034,7 +987,8 @@ fn conversation_header(conn: &Connection, id: &str) -> Result<Value, String> {
             let id: String = r.get(0)?;
             let platform: String = r.get(1)?;
             let cwd: String = r.get(8)?;
-            let (session_id, resume_command) = session_fields(&id, &platform, &cwd);
+            let source_path: String = r.get(10)?;
+            let (session_id, resume_command) = session_fields(&id, &platform, &cwd, &source_path);
             let last_message_at: Option<String> = r.get(5)?;
             let imported_at: String = r.get(9)?;
             let message_count: i64 = r.get(6)?;
@@ -1246,13 +1200,13 @@ fn tool_definitions() -> Value {
                     "query": { "type": "string" },
                     "cwd": { "type": "string", "description": "Restrict to conversations recorded in this directory, its ancestors and its descendants." },
                     "cwd_scope": { "type": "string", "enum": ["tree", "exact", "off"], "description": "Default 'tree'." },
-                    "platform": { "type": "string", "enum": ["claude", "chatgpt", "deepseek", "claude-code", "codex", "pi", "deepseek-harness"] },
+                    "platform": { "type": "string", "enum": ["claude", "chatgpt", "deepseek", "claude-code", "codex", "pi", "deepseek-harness", "opencode", "gemini", "copilot", "qoder", "antigravity"] },
                     "model": { "type": "string" },
                     "sender": { "type": "string", "enum": ["human", "assistant", "meta"], "description": "'human' searches only what you typed; 'assistant' only AI replies." },
                     "message_kind": { "type": "string", "enum": ["text", "tool_use", "tool_result", "thinking"] },
                     "date_from": { "type": "string", "description": "YYYY-MM-DD, inclusive." },
                     "date_to": { "type": "string", "description": "YYYY-MM-DD, inclusive." },
-                    "mode": { "type": "string", "enum": ["auto", "fts", "substring"], "description": "Default 'auto': full-text, falling back to a substring scan for Chinese queries or when full-text finds nothing." },
+                    "mode": { "type": "string", "enum": ["auto", "fts", "substring"], "description": "Default 'auto': full-text (substring-aware, works for Chinese), falling back to a substring scan for terms under three characters or when full-text finds nothing." },
                     "limit": { "type": "integer", "description": "Default 20, max 100." }
                 }
             }
@@ -2163,13 +2117,6 @@ mod tests {
         let (out, cut) = truncate("short", 10);
         assert!(!cut);
         assert_eq!(out, "short");
-    }
-
-    #[test]
-    fn chinese_queries_are_routed_around_the_fts_tokenizer() {
-        assert!(is_cjk_query("重构方案"));
-        assert!(is_cjk_query("fix 数据库"));
-        assert!(!is_cjk_query("database migration"));
     }
 
     #[test]

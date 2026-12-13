@@ -6,7 +6,7 @@
 // stored transcript stays readable and the FTS index stays clean.
 
 use crate::import::{persist_conversations, ProgressFn};
-use crate::models::{ImportSummary, NormalizedConversation, NormalizedMessage};
+use crate::models::{ImportSummary, NormalizedConversation, NormalizedMessage, TokenUsage};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
@@ -30,13 +30,26 @@ pub struct AgentSource {
     pub accessible: bool,      // false if the directory couldn't be read at all
 }
 
-struct ToolDef {
-    tool: &'static str,
-    label: &'static str,
-    dir: fn() -> Option<PathBuf>,
-    /// File-name suffix that marks a session transcript under `dir`.
-    file_suffix: &'static str,
-    parse: fn(&Path) -> Option<NormalizedConversation>,
+pub(crate) struct ToolDef {
+    pub(crate) tool: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) dir: fn() -> Option<PathBuf>,
+    /// File-name suffix that marks a session transcript under `dir`. Several
+    /// alternatives may be given separated by `|` (".json|.jsonl").
+    pub(crate) file_suffix: &'static str,
+    pub(crate) parse: fn(&Path) -> Option<NormalizedConversation>,
+    /// Further directories derived from the main one (Codex keeps archived
+    /// rollouts in a sibling folder).
+    pub(crate) extra_dirs: fn(&Path) -> Vec<PathBuf>,
+    /// For tools that keep many sessions in one store (OpenCode's SQLite
+    /// database): read every session under `dir` at once. When set, `parse`
+    /// and `file_suffix` are unused, and the sessions are re-read on every
+    /// scan — they have no per-file fingerprint and are never pruned.
+    pub(crate) multi: Option<fn(&Path) -> Vec<NormalizedConversation>>,
+}
+
+pub(crate) fn no_extra_dirs(_: &Path) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 fn claude_code_dir() -> Option<PathBuf> {
@@ -69,14 +82,16 @@ fn resolve_dir(def: &ToolDef, overrides: &HashMap<String, String>) -> Option<Pat
     (def.dir)()
 }
 
-fn tool_defs() -> Vec<ToolDef> {
-    vec![
+pub(crate) fn tool_defs() -> Vec<ToolDef> {
+    let mut defs = vec![
         ToolDef {
             tool: "claude-code",
             label: "Claude Code",
             dir: claude_code_dir,
             file_suffix: ".jsonl",
             parse: parse_claude_code_session,
+            extra_dirs: no_extra_dirs,
+            multi: None,
         },
         ToolDef {
             tool: "codex",
@@ -84,6 +99,8 @@ fn tool_defs() -> Vec<ToolDef> {
             dir: codex_dir,
             file_suffix: ".jsonl",
             parse: parse_codex_session,
+            extra_dirs: codex_extra_dirs,
+            multi: None,
         },
         ToolDef {
             tool: "pi",
@@ -91,6 +108,8 @@ fn tool_defs() -> Vec<ToolDef> {
             dir: pi_desktop_dir,
             file_suffix: ".jsonl",
             parse: parse_pi_session,
+            extra_dirs: no_extra_dirs,
+            multi: None,
         },
         ToolDef {
             tool: "deepseek-harness",
@@ -98,8 +117,12 @@ fn tool_defs() -> Vec<ToolDef> {
             dir: deepseek_harness_dir,
             file_suffix: ".jsonl.zstd",
             parse: parse_deepseek_harness_session,
+            extra_dirs: no_extra_dirs,
+            multi: None,
         },
-    ]
+    ];
+    defs.extend(crate::agents_more::tool_defs());
+    defs
 }
 
 /// Recursively collect every file beneath `root` whose name ends in `suffix`.
@@ -112,10 +135,24 @@ fn collect_session_files(root: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_session_files(&path, suffix, out);
-        } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(suffix)) {
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| suffix.split('|').any(|s| n.ends_with(s)))
+        {
             out.push(path);
         }
     }
+}
+
+/// Every transcript a tool keeps: its main directory plus any derived ones.
+fn tool_files(def: &ToolDef, dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_session_files(dir, def.file_suffix, &mut files);
+    for extra in (def.extra_dirs)(dir) {
+        collect_session_files(&extra, def.file_suffix, &mut files);
+    }
+    files
 }
 
 /// Scan every known tool's directory (default path, or the caller-supplied
@@ -130,9 +167,15 @@ pub fn scan_agent_sources(overrides: &HashMap<String, String>) -> Vec<AgentSourc
 
         let mut session_count = 0usize;
         let mut message_count = 0usize;
-        if accessible {
-            let mut files = Vec::new();
-            collect_session_files(dir.as_deref().unwrap(), def.file_suffix, &mut files);
+        if accessible && def.multi.is_some() {
+            for conv in (def.multi.unwrap())(dir.as_deref().unwrap()) {
+                if !conv.messages.is_empty() {
+                    session_count += 1;
+                    message_count += conv.messages.len();
+                }
+            }
+        } else if accessible {
+            let files = tool_files(&def, dir.as_deref().unwrap());
             for path in &files {
                 if let Some(conv) = (def.parse)(path) {
                     if conv.messages.is_empty() {
@@ -160,21 +203,100 @@ fn is_readable_dir(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok()
 }
 
+/// Bump when a parser changes what it extracts from an unchanged file, so the
+/// next scan re-reads every transcript instead of trusting the fingerprints.
+/// Messages written per transaction during a scan (see import_agent_sessions).
+const WRITE_MESSAGE_BUDGET: usize = 2_000;
+
+const PARSER_VERSION: i64 = 3;
+
+/// Platforms produced by this module — the only conversations a scan may
+/// prune or skip on a user's behalf.
+pub(crate) const AGENT_PLATFORMS: &[&str] = &[
+    "claude-code",
+    "codex",
+    "pi",
+    "deepseek-harness",
+    "opencode",
+    "gemini",
+    "copilot",
+    "qoder",
+    "antigravity",
+];
+
+fn fingerprint(path: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    Some((mtime, meta.len() as i64))
+}
+
+struct ScanState {
+    /// path → (mtime_ms, size, parser_version, conversation_id)
+    files: HashMap<String, (i64, i64, i64, Option<String>)>,
+    existing: std::collections::HashSet<String>,
+    excluded: std::collections::HashSet<String>,
+}
+
+fn load_scan_state(conn: &Connection) -> Result<ScanState, String> {
+    let e = |e: rusqlite::Error| e.to_string();
+    let mut files = HashMap::new();
+    let mut stmt = conn
+        .prepare("SELECT path, mtime_ms, size, parser_version, conversation_id FROM source_files")
+        .map_err(e)?;
+    let mut rows = stmt.query([]).map_err(e)?;
+    while let Some(r) = rows.next().map_err(e)? {
+        files.insert(r.get(0).map_err(e)?, (r.get(1).map_err(e)?, r.get(2).map_err(e)?, r.get(3).map_err(e)?, r.get(4).map_err(e)?));
+    }
+    let ids = |sql: &str| -> Result<std::collections::HashSet<String>, String> {
+        let mut stmt = conn.prepare(sql).map_err(e)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    };
+    Ok(ScanState {
+        files,
+        existing: ids("SELECT id FROM conversations")?,
+        excluded: ids("SELECT id FROM excluded_conversations")?,
+    })
+}
+
 /// Parse + persist sessions for the requested tools. `tools` is a list of
 /// `AgentSource.tool` ids; an empty list imports every supported tool.
 /// `overrides` mirrors `scan_agent_sources` — same session-only directory
 /// overrides picked via the manual folder picker.
+///
+/// Incremental: a transcript whose size and mtime match the last scan (and
+/// whose conversation is still in the archive) is not opened again. Parsing
+/// happens without the database lock, so the UI stays usable during a scan;
+/// the lock is held only to read fingerprints and to write the results.
+///
+/// `manual` is an explicit import from the scan dialog: it re-reads every
+/// file and brings back sessions the user had deleted from the archive.
+/// Automatic sync leaves those deleted.
 pub fn import_agent_sessions(
-    conn: &mut Connection,
+    db: &std::sync::Mutex<Connection>,
     tools: &[String],
     overrides: &HashMap<String, String>,
     batch_id: &str,
     on_progress: Option<ProgressFn>,
+    manual: bool,
 ) -> Result<ImportSummary, String> {
     let want = |t: &str| tools.is_empty() || tools.iter().any(|x| x == t);
+    let state = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        load_scan_state(&conn)?
+    };
 
-    let mut conversations: Vec<NormalizedConversation> = Vec::new();
+    // (path, mtime, size, parsed conversation)
+    let mut parsed: Vec<(String, i64, i64, Option<NormalizedConversation>)> = Vec::new();
+    let mut unchanged = 0i64;
     let mut tools_used: Vec<&str> = Vec::new();
+    // Sessions from multi-session stores: no per-file bookkeeping.
+    let mut whole_store: Vec<NormalizedConversation> = Vec::new();
 
     for def in tool_defs() {
         if !want(def.tool) {
@@ -184,27 +306,128 @@ pub fn import_agent_sessions(
         if !is_readable_dir(&dir) {
             continue;
         }
-        let mut files = Vec::new();
-        collect_session_files(&dir, def.file_suffix, &mut files);
-        let before = conversations.len();
-        for path in &files {
-            if let Some(conv) = (def.parse)(path) {
-                if !conv.messages.is_empty() {
-                    conversations.push(conv);
+        if let Some(multi) = def.multi {
+            let convs: Vec<NormalizedConversation> =
+                multi(&dir).into_iter().filter(|c| !c.messages.is_empty()).collect();
+            if !convs.is_empty() {
+                tools_used.push(def.tool);
+            }
+            whole_store.extend(convs);
+            continue;
+        }
+        let files = tool_files(&def, &dir);
+        let mut found = false;
+        for (idx, path) in files.iter().enumerate() {
+            if let Some(cb) = on_progress {
+                if idx % 10 == 0 || idx + 1 == files.len() {
+                    cb("parse", idx + 1, files.len());
                 }
             }
+            let Some((mtime, size)) = fingerprint(path) else { continue };
+            let key = path.to_string_lossy().into_owned();
+            if !manual {
+                if let Some((m, s, v, conv_id)) = state.files.get(&key) {
+                    let still_there = conv_id.as_ref().is_none_or(|id| state.existing.contains(id) || state.excluded.contains(id));
+                    if *m == mtime && *s == size && *v == PARSER_VERSION && still_there {
+                        unchanged += 1;
+                        continue;
+                    }
+                }
+            }
+            let conv = (def.parse)(path).filter(|c| !c.messages.is_empty());
+            found |= conv.is_some();
+            parsed.push((key, mtime, size, conv));
         }
-        if conversations.len() > before {
+        if found {
             tools_used.push(def.tool);
         }
     }
 
-    let total = conversations.len() as i64;
+    let conversations: Vec<NormalizedConversation> = parsed
+        .iter()
+        .filter_map(|(_, _, _, c)| c.clone())
+        .chain(whole_store)
+        .filter(|c| manual || !state.excluded.contains(&c.id))
+        .collect();
+    let total = conversations.len() as i64 + unchanged;
     let now = chrono::Utc::now().to_rfc3339();
 
+    // Written in slices, each its own transaction, releasing the lock in
+    // between: indexing tens of thousands of messages (the first scan after
+    // an upgrade) would otherwise freeze every other command for a minute.
+    let (mut added, mut updated, mut skipped) = (0i64, 0i64, 0i64);
+    let mut slice_start = 0;
+    while slice_start < conversations.len() {
+        let mut end = slice_start;
+        let mut budget = 0usize;
+        while end < conversations.len() && (end == slice_start || budget + conversations[end].messages.len() <= WRITE_MESSAGE_BUDGET) {
+            budget += conversations[end].messages.len();
+            end += 1;
+        }
+        let mut conn = db.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let (a, u, s) = persist_conversations(&tx, &conversations[slice_start..end], batch_id, &now, on_progress)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        added += a;
+        updated += u;
+        skipped += s;
+        slice_start = end;
+    }
+
+    let mut conn = db.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let (added, updated, skipped) =
-        persist_conversations(&tx, &conversations, batch_id, &now, on_progress)?;
+    {
+        let e = |e: rusqlite::Error| e.to_string();
+        if manual {
+            for c in &conversations {
+                tx.execute("DELETE FROM excluded_conversations WHERE id = ?1", [&c.id]).map_err(e)?;
+            }
+        }
+        // A file that still exists but no longer yields a session (a subagent
+        // transcript imported before those were recognised) takes its old
+        // conversation with it. A file that was *removed* from disk keeps its
+        // conversation — keeping history the agent pruned is the point.
+        let mut prune = tx
+            .prepare(&format!(
+                "SELECT id FROM conversations WHERE source_path = ?1 AND platform IN ({})",
+                AGENT_PLATFORMS.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(",")
+            ))
+            .map_err(e)?;
+        // Subagent transcripts imported by older versions whose files are
+        // gone. Claude session ids are UUIDs, so this prefix is only them.
+        let orphans: Vec<String> = tx
+            .prepare("SELECT id FROM conversations WHERE id LIKE 'cc:agent-%'")
+            .map_err(e)?
+            .query_map([], |r| r.get(0))
+            .map_err(e)?
+            .collect::<Result<_, _>>()
+            .map_err(e)?;
+        for id in orphans {
+            crate::commands::delete_conversation_rows(&tx, &id)?;
+        }
+        let mut upsert = tx
+            .prepare(
+                "INSERT INTO source_files (path, mtime_ms, size, parser_version, conversation_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(path) DO UPDATE SET mtime_ms = excluded.mtime_ms, size = excluded.size,
+                    parser_version = excluded.parser_version, conversation_id = excluded.conversation_id",
+            )
+            .map_err(e)?;
+        for (path, mtime, size, conv) in &parsed {
+            if conv.is_none() {
+                let stale: Vec<String> = prune
+                    .query_map([path], |r| r.get(0))
+                    .map_err(e)?
+                    .collect::<Result<_, _>>()
+                    .map_err(e)?;
+                for id in stale {
+                    crate::commands::delete_conversation_rows(&tx, &id)?;
+                }
+            }
+            let conv_id = conv.as_ref().map(|c| c.id.clone());
+            upsert.execute(rusqlite::params![path, mtime, size, PARSER_VERSION, conv_id]).map_err(e)?;
+        }
+    }
 
     let platform = if tools_used.len() == 1 {
         tools_used[0].to_string()
@@ -214,7 +437,7 @@ pub fn import_agent_sessions(
     tx.execute(
         "INSERT INTO import_batches (id, source_file, platform, imported_at, added_count, updated_count, skipped_count)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        rusqlite::params![batch_id, "local-agent-scan", platform, now, added, updated, skipped],
+        rusqlite::params![batch_id, "local-agent-scan", platform, now, added, updated, skipped + unchanged],
     )
     .map_err(|e| e.to_string())?;
 
@@ -224,27 +447,164 @@ pub fn import_agent_sessions(
         platform,
         added,
         updated,
-        skipped,
+        skipped: skipped + unchanged,
         total_in_file: total,
     })
 }
 
 // ─── Shared content extraction ───────────────────────────────────────────────
 
+/// One content block of a turn, ready to become a stored message. `text` is
+/// the rendered markdown (also what search indexes); `meta` is structured side
+/// data the reader uses to group steps, pair calls with results and draw diffs.
+pub(crate) struct Block {
+    pub(crate) kind: &'static str,
+    pub(crate) text: String,
+    pub(crate) meta: Option<Value>,
+}
+
+impl Block {
+    pub(crate) fn text(kind: &'static str, text: impl Into<String>) -> Self {
+        Block { kind, text: text.into(), meta: None }
+    }
+    pub(crate) fn event(text: impl Into<String>, event: &str) -> Self {
+        Block { kind: "text", text: text.into(), meta: Some(serde_json::json!({ "event": event })) }
+    }
+}
+
+/// Longest string kept verbatim inside a tool call's stored input. Edit
+/// old/new strings are what the diff view needs, so they get far more room
+/// than incidental fields; anything past the cap is cut with a marker.
+const INPUT_FIELD_CAP: usize = 4_000;
+const DIFF_FIELD_CAP: usize = 60_000;
+
+pub(crate) fn cap_str(s: &str, cap: usize) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    let mut end = cap;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[truncated]", &s[..end])
+}
+
+/// Copy of a tool input that is safe to store as JSON next to every call:
+/// Write's file body is dropped (it is already the message text) and other
+/// long strings are capped.
+fn trimmed_input(tool: &str, input: &Value) -> Value {
+    fn walk(v: &Value, cap: usize) -> Value {
+        match v {
+            Value::String(s) => Value::String(cap_str(s, cap)),
+            Value::Array(a) => Value::Array(a.iter().map(|x| walk(x, cap)).collect()),
+            Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), walk(x, cap))).collect()),
+            other => other.clone(),
+        }
+    }
+    match input {
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in m {
+                if tool == "Write" && k == "content" {
+                    continue;
+                }
+                let cap = match (tool, k.as_str()) {
+                    (_, "old_string" | "new_string" | "edits" | "patch") => DIFF_FIELD_CAP,
+                    _ => INPUT_FIELD_CAP,
+                };
+                out.insert(k.clone(), walk(v, cap));
+            }
+            Value::Object(out)
+        }
+        Value::Null => Value::Object(Default::default()),
+        other => walk(other, INPUT_FIELD_CAP),
+    }
+}
+
+pub(crate) fn tool_use_block(name: &str, input: &Value, call_id: Option<&str>) -> Block {
+    let mut meta = serde_json::json!({ "tool": name, "input": trimmed_input(name, input) });
+    if let Some(id) = call_id.filter(|s| !s.is_empty()) {
+        meta["callId"] = Value::String(id.to_string());
+    }
+    Block { kind: "tool_use", text: format_tool_use(name, input), meta: Some(meta) }
+}
+
+/// `images` are markdown image strings appended after the output block.
+pub(crate) fn tool_result_block(output: &str, call_id: Option<&str>, is_error: bool, images: Vec<String>) -> Block {
+    let mut text = if output.trim().is_empty() && !images.is_empty() {
+        String::new()
+    } else {
+        format!("```\n{output}\n```")
+    };
+    for img in images {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&img);
+    }
+    let mut meta = serde_json::json!({});
+    if let Some(id) = call_id.filter(|s| !s.is_empty()) {
+        meta["callId"] = Value::String(id.to_string());
+    }
+    if is_error {
+        meta["isError"] = Value::Bool(true);
+    }
+    Block { kind: "tool_result", text, meta: Some(meta) }
+}
+
+fn image_markdown(block: &Value) -> Option<String> {
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) != Some("base64") {
+        return None;
+    }
+    let media_type = source.get("media_type").and_then(Value::as_str).unwrap_or("image/png");
+    let data = source.get("data").and_then(Value::as_str).filter(|d| !d.is_empty())?;
+    Some(format!("![](<data:{media_type};base64,{data}>)"))
+}
+
+/// Text and images of a tool result's `content`, which is either a plain
+/// string or — for results that carry an image, a document or several parts —
+/// an array of typed parts.
+fn tool_result_parts(content: Option<&Value>) -> (String, Vec<String>) {
+    match content {
+        Some(Value::String(s)) => (s.clone(), Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut texts = Vec::new();
+            let mut images = Vec::new();
+            for item in items {
+                match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" | "input_text" | "output_text" => {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            texts.push(t.to_string());
+                        }
+                    }
+                    "image" => images.extend(image_markdown(item)),
+                    "tool_reference" => {
+                        if let Some(n) = item.get("tool_name").and_then(Value::as_str) {
+                            texts.push(format!("[tool: {n}]"));
+                        }
+                    }
+                    "document" => texts.push("[document]".to_string()),
+                    _ => {}
+                }
+            }
+            (texts.join("\n"), images)
+        }
+        _ => (String::new(), Vec::new()),
+    }
+}
+
 /// Pull every content block out of a message `content` field (string or array
-/// of typed blocks) as `(kind, text)` pairs. Unlike the old text-only
-/// extraction, tool_use / tool_result / thinking are kept — tagged with their
-/// kind so the frontend can filter which parts to show. tool_use and
-/// tool_result are formatted as markdown code blocks; text and thinking are
-/// returned verbatim.
-fn extract_blocks(content: &Value) -> Vec<(String, String)> {
+/// of typed blocks). tool_use / tool_result / thinking are kept — tagged with
+/// their kind so the frontend can filter which parts to show.
+pub(crate) fn extract_blocks(content: &Value) -> Vec<Block> {
     match content {
         Value::String(s) => {
             let t = s.trim();
             if t.is_empty() {
                 vec![]
             } else {
-                vec![("text".to_string(), t.to_string())]
+                vec![Block::text("text", t)]
             }
         }
         Value::Array(items) => {
@@ -260,33 +620,32 @@ fn extract_blocks(content: &Value) -> Vec<(String, String)> {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         if !s.trim().is_empty() {
-                            out.push(("text".to_string(), s.to_string()));
+                            out.push(Block::text("text", s));
                         }
                     }
-                    "tool_use" => out.push(("tool_use".to_string(), format_tool_use(item))),
-                    "tool_result" => out.push(("tool_result".to_string(), format_tool_result(item))),
+                    "tool_use" => {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let input = item.get("input").cloned().unwrap_or(Value::Null);
+                        out.push(tool_use_block(name, &input, item.get("id").and_then(Value::as_str)));
+                    }
+                    "tool_result" => {
+                        let (text, images) = tool_result_parts(item.get("content"));
+                        out.push(tool_result_block(
+                            &text,
+                            item.get("tool_use_id").and_then(Value::as_str),
+                            item.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                            images,
+                        ));
+                    }
                     "thinking" => {
                         let s = item.get("thinking").and_then(Value::as_str).unwrap_or("");
                         if !s.trim().is_empty() {
-                            out.push(("thinking".to_string(), s.to_string()));
+                            out.push(Block::text("thinking", s));
                         }
                     }
                     "image" => {
-                        if let Some(source) = item.get("source") {
-                            let src_type = source.get("type").and_then(Value::as_str).unwrap_or("");
-                            if src_type == "base64" {
-                                let media_type = source
-                                    .get("media_type")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("image/png");
-                                let data = source.get("data").and_then(Value::as_str).unwrap_or("");
-                                if !data.is_empty() {
-                                    out.push((
-                                        "text".to_string(),
-                                        format!("![](<data:{media_type};base64,{data}>)"),
-                                    ));
-                                }
-                            }
+                        if let Some(md) = image_markdown(item) {
+                            out.push(Block::text("text", md));
                         }
                     }
                     _ => {}
@@ -298,56 +657,88 @@ fn extract_blocks(content: &Value) -> Vec<(String, String)> {
     }
 }
 
-/// Render a `tool_use` block as markdown. Write/Edit become a code block
-/// (language guessed from the file extension); Bash becomes a bash block;
-/// everything else collapses to a one-line summary. The tool name + target are
+fn input_str<'a>(input: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+/// `- old` / `+ new` lines for one string replacement.
+fn replacement_diff(old: &str, new: &str) -> String {
+    let mut out = String::new();
+    for l in old.lines() {
+        out.push('-');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in new.lines() {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Render a tool call as markdown. Write becomes a code block (language from
+/// the file extension), Edit/MultiEdit a diff, Bash a bash block, a patch a
+/// diff block; everything else a one-line summary. The tool name + target are
 /// kept as a language-neutral inline-code prefix; the localized category label
 /// ("Tool call" / "工具调用") is rendered by the frontend from `kind`.
-fn format_tool_use(block: &Value) -> String {
-    let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
-    let input = block.get("input");
+fn format_tool_use(name: &str, input: &Value) -> String {
     match name {
         "Write" => {
-            let path = input
-                .and_then(|i| i.get("file_path"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let code = input
-                .and_then(|i| i.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let path = input_str(input, &["file_path", "path"]);
+            let code = input_str(input, &["content"]);
             let lang = language_from_path(path);
             format!("`Write {path}`\n\n```{lang}\n{code}\n```")
         }
         "Edit" => {
-            let path = input
-                .and_then(|i| i.get("file_path"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let code = input
-                .and_then(|i| i.get("new_string"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let lang = language_from_path(path);
-            format!("`Edit {path}`\n\n```{lang}\n{code}\n```")
+            let path = input_str(input, &["file_path", "path"]);
+            let new = input
+                .get("new_string")
+                .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+                .unwrap_or_default();
+            match input.get("old_string").and_then(Value::as_str) {
+                Some(old) => format!("`Edit {path}`\n\n```diff\n{}```", replacement_diff(old, &new)),
+                None => {
+                    let lang = language_from_path(path);
+                    format!("`Edit {path}`\n\n```{lang}\n{new}\n```")
+                }
+            }
+        }
+        "MultiEdit" => {
+            let path = input_str(input, &["file_path", "path"]);
+            let mut diff = String::new();
+            for e in input.get("edits").and_then(Value::as_array).into_iter().flatten() {
+                if !diff.is_empty() {
+                    diff.push_str("@@\n");
+                }
+                diff.push_str(&replacement_diff(
+                    e.get("old_string").and_then(Value::as_str).unwrap_or(""),
+                    e.get("new_string").and_then(Value::as_str).unwrap_or(""),
+                ));
+            }
+            format!("`MultiEdit {path}`\n\n```diff\n{diff}```")
         }
         "Bash" => {
-            let command = input
-                .and_then(|i| i.get("command"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let command = input_str(input, &["command", "cmd"]);
             format!("`Bash`\n\n```bash\n{command}\n```")
         }
+        "Patch" => {
+            let patch = input_str(input, &["patch"]);
+            format!("`Patch`\n\n```diff\n{patch}\n```")
+        }
+        "exec" => {
+            let code = input_str(input, &["code"]);
+            format!("`exec`\n\n```javascript\n{code}\n```")
+        }
         _ => {
-            let detail = match input {
-                Some(Value::Object(m)) => m
-                    .get("file_path")
-                    .or_else(|| m.get("pattern"))
-                    .or_else(|| m.get("url"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                _ => "",
-            };
+            let detail = input_str(
+                input,
+                &["file_path", "path", "pattern", "url", "query", "command", "description", "prompt"],
+            );
+            let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            let detail: String = detail.chars().take(160).collect();
             if detail.is_empty() {
                 format!("`{name}`")
             } else {
@@ -355,14 +746,6 @@ fn format_tool_use(block: &Value) -> String {
             }
         }
     }
-}
-
-/// Render a `tool_result` block (diff / file content / command output) as a
-/// plain code block. No language hint — the content type is ambiguous. The
-/// localized "Tool result" label is added by the frontend from `kind`.
-fn format_tool_result(block: &Value) -> String {
-    let content = block.get("content").and_then(Value::as_str).unwrap_or("");
-    format!("```\n{content}\n```")
 }
 
 /// Best-effort syntax language from a file extension, defaulting to plaintext.
@@ -406,7 +789,7 @@ fn basename(path: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn build_title(cwd: Option<&str>, first_user: Option<&str>) -> String {
+pub(crate) fn build_title(cwd: Option<&str>, first_user: Option<&str>) -> String {
     let project = cwd.and_then(basename);
     let snippet = first_user.map(|s| {
         let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -436,14 +819,104 @@ fn build_title(cwd: Option<&str>, first_user: Option<&str>) -> String {
 /// Exception: Claude Code wraps text the human *pasted* in
 /// `<pasted_content id="…">…</pasted_content id="…">`, so a turn that begins
 /// with a paste is still real human input.
-fn is_synthetic_local_wrapper(text: &str) -> bool {
+pub(crate) fn is_synthetic_local_wrapper(text: &str) -> bool {
     let t = text.trim();
     t.starts_with('<') && t.contains("</") && !t.starts_with("<pasted_content")
 }
 
+pub(crate) fn into_message(id: String, sender: &str, block: Block, ts: &Option<String>, model: Option<String>) -> NormalizedMessage {
+    NormalizedMessage {
+        id,
+        sender: sender.to_string(),
+        text: block.text,
+        created_at: ts.clone(),
+        kind: block.kind.to_string(),
+        model: if sender == "assistant" { model } else { None },
+        meta: block.meta.map(|m| m.to_string()),
+    }
+}
+
+/// Remove every `<tag>…</tag>` section. Claude Code appends system reminders
+/// to real user turns; they are context for the model, not something typed.
+pub(crate) fn strip_tag_sections(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        out.push_str(&rest[..start]);
+        match rest[start..].find(&close) {
+            Some(end) => rest = &rest[start + end + close.len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn tag_inner<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    Some(text[start..end].trim())
+}
+
+/// `<command-name>/compact</command-name>…<command-args>keep it short</command-args>`
+/// → `/compact keep it short`.
+fn slash_command(text: &str) -> Option<String> {
+    let name = tag_inner(text, "command-name")?;
+    let name = if name.starts_with('/') { name.to_string() } else { format!("/{name}") };
+    match tag_inner(text, "command-args").filter(|a| !a.is_empty()) {
+        Some(args) => Some(format!("{name} {args}")),
+        None => Some(name),
+    }
+}
+
+pub(crate) const COMPACT_PREFIX: &str = "This session is being continued from a previous conversation";
+
 // ─── Claude Code (~/.claude/projects/**/<session>.jsonl) ─────────────────────
 
-fn parse_claude_code_session(path: &Path) -> Option<NormalizedConversation> {
+/// Subagent transcripts (`<session>/subagents/agent-*.jsonl`) and the CLI's
+/// own journal sit beside real sessions. A subagent's work already shows up in
+/// its parent as the Task call and its result, so importing them would add a
+/// second, context-free copy as a separate conversation.
+pub(crate) fn is_claude_side_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.starts_with("agent-")
+        || name == "journal.jsonl"
+        || path.components().any(|c| c.as_os_str() == "subagents")
+}
+
+fn claude_usage(message: &Value) -> Option<TokenUsage> {
+    let u = message.get("usage")?;
+    let n = |k: &str| u.get(k).and_then(Value::as_i64).unwrap_or(0);
+    Some(TokenUsage {
+        input: n("input_tokens"),
+        output: n("output_tokens"),
+        cache_read: n("cache_read_input_tokens"),
+        cache_write: n("cache_creation_input_tokens"),
+    })
+}
+
+pub(crate) fn sum_usage<'a>(parts: impl Iterator<Item = &'a TokenUsage>) -> TokenUsage {
+    let mut t = TokenUsage::default();
+    for u in parts {
+        t.input += u.input;
+        t.output += u.output;
+        t.cache_read += u.cache_read;
+        t.cache_write += u.cache_write;
+    }
+    t
+}
+
+pub(crate) fn parse_claude_code_session(path: &Path) -> Option<NormalizedConversation> {
+    if is_claude_side_file(path) {
+        return None;
+    }
     let file = File::open(path).ok()?;
     let reader = BufReader::new(file);
 
@@ -452,6 +925,11 @@ fn parse_claude_code_session(path: &Path) -> Option<NormalizedConversation> {
     let mut messages: Vec<NormalizedMessage> = Vec::new();
     let mut created_at: Option<String> = None;
     let mut updated_at: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut custom_title: Option<String> = None;
+    // One API response is written as several lines (one per content block),
+    // each repeating the same `usage`; keyed by message id so it counts once.
+    let mut usage: HashMap<String, TokenUsage> = HashMap::new();
 
     for line in reader.lines().map_while(Result::ok) {
         let value: Value = match serde_json::from_str(&line) {
@@ -459,7 +937,24 @@ fn parse_claude_code_session(path: &Path) -> Option<NormalizedConversation> {
             Err(_) => continue,
         };
         let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
-        if ty != "user" && ty != "assistant" {
+        match ty {
+            "ai-title" => {
+                ai_title = value.get("aiTitle").and_then(Value::as_str).map(String::from);
+                continue;
+            }
+            "custom-title" => {
+                custom_title = value
+                    .get("customTitle")
+                    .or_else(|| value.get("title"))
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                continue;
+            }
+            "user" | "assistant" => {}
+            _ => continue,
+        }
+        // Inline subagent turns (older CLIs wrote them into the parent file).
+        if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         if cwd.is_none() {
@@ -475,6 +970,13 @@ fn parse_claude_code_session(path: &Path) -> Option<NormalizedConversation> {
         // models mid-way (/model, or a subagent on a different one), so this
         // is read per turn rather than once for the file.
         let turn_model = message.get("model").and_then(Value::as_str).map(String::from);
+        if ty == "assistant" {
+            if let (Some(mid), Some(u)) = (message.get("id").and_then(Value::as_str), claude_usage(message)) {
+                usage.insert(mid.to_string(), u);
+            }
+        }
+        let is_compact = value.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
+        let is_meta_flag = value.get("isMeta").and_then(Value::as_bool) == Some(true);
 
         // Split the turn's content into per-block messages so tool calls,
         // results, and thinking are preserved (tagged by `kind`) and filterable.
@@ -482,36 +984,52 @@ fn parse_claude_code_session(path: &Path) -> Option<NormalizedConversation> {
         if blocks.is_empty() {
             continue;
         }
-        if created_at.is_none() {
-            created_at = ts.clone();
-        }
-        if ts.is_some() {
-            updated_at = ts.clone();
-        }
-        for (i, (kind, text)) in blocks.into_iter().enumerate() {
+        let mut pushed = false;
+        for (i, mut block) in blocks.into_iter().enumerate() {
             // "meta" = CLI-injected local content riding on a user-role turn —
             // shown in the transcript but kept out of the human-input count/nav
             // and search role scoping. Tool output (tool_use/tool_result/thinking)
             // is agent-side work, so it's tagged "assistant", never "human".
-            let sender = match kind.as_str() {
-                "tool_use" | "tool_result" | "thinking" => "assistant".to_string(),
-                _ if ty != "user" => "assistant".to_string(),
-                _ if is_synthetic_local_wrapper(&text) => "meta".to_string(),
-                _ => "human".to_string(),
+            let sender = if block.kind != "text" || ty != "user" {
+                "assistant"
+            } else if is_compact || block.text.trim_start().starts_with(COMPACT_PREFIX) {
+                block.meta = Some(serde_json::json!({ "event": "compact" }));
+                "meta"
+            } else {
+                let cleaned = strip_tag_sections(&block.text, "system-reminder");
+                let cleaned = cleaned.trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if let Some(cmd) = slash_command(cleaned) {
+                    block = Block::event(cmd, "command");
+                    "meta"
+                } else if cleaned.starts_with("[Request interrupted by user") {
+                    block = Block::event(cleaned, "interrupted");
+                    "meta"
+                } else {
+                    block.text = cleaned.to_string();
+                    if is_meta_flag || is_synthetic_local_wrapper(cleaned) {
+                        "meta"
+                    } else {
+                        "human"
+                    }
+                }
             };
             let msg_id = turn_uuid
                 .clone()
                 .map(|u| format!("{u}_{i}"))
                 .unwrap_or_else(|| format!("{session_id}_{}", messages.len()));
-            let model = if sender == "assistant" { turn_model.clone() } else { None };
-            messages.push(NormalizedMessage {
-                id: msg_id,
-                sender,
-                text,
-                created_at: ts.clone(),
-                kind,
-                model,
-            });
+            messages.push(into_message(msg_id, sender, block, &ts, turn_model.clone()));
+            pushed = true;
+        }
+        if pushed {
+            if created_at.is_none() {
+                created_at = ts.clone();
+            }
+            if ts.is_some() {
+                updated_at = ts.clone();
+            }
         }
     }
 
@@ -523,7 +1041,8 @@ fn parse_claude_code_session(path: &Path) -> Option<NormalizedConversation> {
         .iter()
         .find(|m| m.sender == "human")
         .map(|m| m.text.as_str());
-    let title = build_title(cwd.as_deref(), first_user);
+    let named = custom_title.as_deref().or(ai_title.as_deref()).filter(|t| !t.trim().is_empty());
+    let title = build_title(cwd.as_deref(), named.or(first_user));
 
     Some(NormalizedConversation {
         id: format!("cc:{session_id}"),
@@ -536,10 +1055,129 @@ fn parse_claude_code_session(path: &Path) -> Option<NormalizedConversation> {
         created_at,
         updated_at,
         messages,
+        usage: sum_usage(usage.values()),
     })
 }
 
 // ─── Codex CLI (~/.codex/sessions/**/rollout-*.jsonl) ────────────────────────
+
+/// Archived rollouts live beside the live ones, under `archived_sessions`.
+fn codex_extra_dirs(sessions: &Path) -> Vec<PathBuf> {
+    sessions
+        .parent()
+        .map(|p| vec![p.join("archived_sessions")])
+        .unwrap_or_default()
+}
+
+type TitleIndex = std::sync::Arc<HashMap<String, String>>;
+
+/// Thread names from `~/.codex/session_index.jsonl` (later lines win). Cached
+/// per file + mtime: every rollout in a scan looks its title up here.
+fn codex_thread_names(rollout: &Path) -> Option<TitleIndex> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(PathBuf, std::time::SystemTime, TitleIndex)>> = Mutex::new(None);
+
+    let index = rollout.ancestors().skip(1).take(6).map(|d| d.join("session_index.jsonl")).find(|p| p.is_file())?;
+    let mtime = std::fs::metadata(&index).and_then(|m| m.modified()).ok()?;
+    let mut guard = CACHE.lock().ok()?;
+    if let Some((p, t, names)) = guard.as_ref() {
+        if *p == index && *t == mtime {
+            return Some(names.clone());
+        }
+    }
+    let mut names = HashMap::new();
+    for line in BufReader::new(File::open(&index).ok()?).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if let (Some(id), Some(name)) = (
+            v.get("id").and_then(Value::as_str),
+            v.get("thread_name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()),
+        ) {
+            names.insert(id.to_string(), name.to_string());
+        }
+    }
+    let names = std::sync::Arc::new(names);
+    *guard = Some((index, mtime, names.clone()));
+    Some(names)
+}
+
+/// What the human actually asked, out of a Codex user turn. Codex injects
+/// AGENTS.md and environment context as user messages, and the VS Code
+/// extension wraps the prompt in its own context preamble.
+fn clean_codex_user_text(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.starts_with("# AGENTS.md instructions") || is_synthetic_local_wrapper(t) {
+        return None;
+    }
+    const VSCODE: &str = "## My request for Codex:";
+    if let Some(i) = t.find(VSCODE) {
+        let req = t[i + VSCODE.len()..].trim();
+        return (!req.is_empty()).then(|| req.to_string());
+    }
+    Some(t.to_string())
+}
+
+/// Codex's shell tools under the names the reader knows.
+fn codex_tool(name: &str, args: Value) -> (String, Value) {
+    match name {
+        "exec_command" => {
+            let mut input = serde_json::json!({ "command": args.get("cmd").cloned().unwrap_or(Value::Null) });
+            if let Some(w) = args.get("workdir") {
+                input["workdir"] = w.clone();
+            }
+            ("Bash".into(), input)
+        }
+        "shell" | "container.exec" | "local_shell" => {
+            let cmd = match args.get("command") {
+                Some(Value::Array(parts)) => {
+                    let parts: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+                    // `["bash", "-lc", "<script>"]` → the script itself.
+                    if parts.len() == 3 && parts[1] == "-lc" {
+                        parts[2].to_string()
+                    } else {
+                        parts.join(" ")
+                    }
+                }
+                Some(Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            ("Bash".into(), serde_json::json!({ "command": cmd }))
+        }
+        "apply_patch" => {
+            let patch = args.get("input").cloned().unwrap_or(args);
+            ("Patch".into(), serde_json::json!({ "patch": patch }))
+        }
+        _ => (name.to_string(), args),
+    }
+}
+
+/// Text of a Codex tool output plus whether it reports a failure. Outputs are
+/// a string (sometimes JSON `{output, metadata: {exit_code}}`) or an array of
+/// `input_text` parts.
+fn codex_output(output: Option<&Value>) -> (String, bool) {
+    let text = match output {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Object(_)) => output.map(|v| v.to_string()).unwrap_or_default(),
+        _ => String::new(),
+    };
+    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&text) {
+        if let Some(out) = m.get("output").and_then(Value::as_str) {
+            let code = m.get("metadata").and_then(|x| x.get("exit_code")).and_then(Value::as_i64).unwrap_or(0);
+            return (out.to_string(), code != 0);
+        }
+    }
+    let failed = ["Process exited with code ", "Exit code: "].iter().any(|marker| {
+        text.find(marker).is_some_and(|i| {
+            let digits: String = text[i + marker.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i64>().is_ok_and(|c| c != 0)
+        })
+    });
+    (text, failed)
+}
 
 fn parse_codex_session(path: &Path) -> Option<NormalizedConversation> {
     let file = File::open(path).ok()?;
@@ -550,10 +1188,12 @@ fn parse_codex_session(path: &Path) -> Option<NormalizedConversation> {
     let mut messages: Vec<NormalizedMessage> = Vec::new();
     let mut created_at: Option<String> = None;
     let mut updated_at: Option<String> = None;
+    let mut usage = TokenUsage::default();
     // Codex records the model on the session/turn envelope rather than on the
     // message itself; `turn_context` is re-emitted whenever it changes, so we
     // carry the latest one forward onto the assistant turns that follow.
     let mut current_model: Option<String> = None;
+    let mut seen_meta = false;
 
     for line in reader.lines().map_while(Result::ok) {
         let value: Value = match serde_json::from_str(&line) {
@@ -562,69 +1202,150 @@ fn parse_codex_session(path: &Path) -> Option<NormalizedConversation> {
         };
         let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
         let ts = value.get("timestamp").and_then(Value::as_str).map(String::from);
+        let payload = value.get("payload");
 
-        if ty == "turn_context" {
-            if let Some(m) = value
-                .get("payload")
-                .and_then(|p| p.get("model"))
-                .and_then(Value::as_str)
-            {
-                current_model = Some(m.to_string());
+        let mut out: Vec<(&str, Block)> = Vec::new();
+        match ty {
+            "turn_context" => {
+                if let Some(m) = payload.and_then(|p| p.get("model")).and_then(Value::as_str) {
+                    current_model = Some(m.to_string());
+                }
+                continue;
             }
-            continue;
-        }
-
-        if ty == "session_meta" {
-            let payload = value.get("payload");
-            // Keep the FIRST session_meta, not the last. A resumed session
-            // writes a second one describing the session it forked from, and
-            // that parent id is shared by every file resumed off it — taking
-            // the last one collapsed 74 Codex sessions into 31 ids, so 43 were
-            // lost and the survivors swapped content on every rescan. The first
-            // entry is the file's own identity and matches its filename uuid.
-            if session_id.is_none() {
-                session_id = payload
-                    .and_then(|p| p.get("id"))
-                    .and_then(Value::as_str)
-                    .map(String::from);
+            "session_meta" => {
+                // Keep the FIRST session_meta, not the last. A resumed session
+                // writes a second one describing the session it forked from, and
+                // that parent id is shared by every file resumed off it — taking
+                // the last one collapsed 74 Codex sessions into 31 ids, so 43 were
+                // lost and the survivors swapped content on every rescan. The first
+                // entry is the file's own identity and matches its filename uuid.
+                if !seen_meta {
+                    seen_meta = true;
+                    // A spawned subagent writes its own rollout; the parent's
+                    // spawn/wait calls already carry what it reported back.
+                    if payload.and_then(|p| p.get("source")).and_then(|s| s.get("subagent")).is_some() {
+                        return None;
+                    }
+                }
+                if session_id.is_none() {
+                    session_id = payload.and_then(|p| p.get("id")).and_then(Value::as_str).map(String::from);
+                }
+                if cwd.is_none() {
+                    cwd = payload.and_then(|p| p.get("cwd")).and_then(Value::as_str).map(String::from);
+                }
+                if current_model.is_none() {
+                    current_model = payload
+                        .and_then(|p| p.get("model").or_else(|| p.get("collaboration_mode").and_then(|c| c.get("model"))))
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                }
+                if created_at.is_none() {
+                    created_at = ts;
+                }
+                continue;
             }
-            if cwd.is_none() {
-                cwd = payload
-                    .and_then(|p| p.get("cwd"))
-                    .and_then(Value::as_str)
-                    .map(String::from);
+            "compacted" => {
+                let text = payload.and_then(|p| p.get("message")).and_then(Value::as_str).unwrap_or("");
+                if !text.trim().is_empty() {
+                    let mut b = Block::text("text", text);
+                    b.meta = Some(serde_json::json!({ "event": "compact" }));
+                    out.push(("meta", b));
+                }
             }
-            if current_model.is_none() {
-                current_model = payload
-                    .and_then(|p| p.get("model").or_else(|| {
-                        p.get("collaboration_mode").and_then(|c| c.get("model"))
-                    }))
-                    .and_then(Value::as_str)
-                    .map(String::from);
+            "event_msg" => match payload.and_then(|p| p.get("type")).and_then(Value::as_str) {
+                Some("token_count") => {
+                    if let Some(t) = payload.and_then(|p| p.pointer("/info/total_token_usage")) {
+                        let n = |k: &str| t.get(k).and_then(Value::as_i64).unwrap_or(0);
+                        let cached = n("cached_input_tokens");
+                        usage = TokenUsage {
+                            input: (n("input_tokens") - cached).max(0),
+                            output: n("output_tokens"),
+                            cache_read: cached,
+                            cache_write: n("cache_write_input_tokens"),
+                        };
+                    }
+                    continue;
+                }
+                Some("turn_aborted") => out.push(("meta", Block::event("[Request interrupted by user]", "interrupted"))),
+                _ => continue,
+            },
+            "response_item" => {
+                let Some(p) = payload else { continue };
+                let call_id = p.get("call_id").and_then(Value::as_str);
+                match p.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "message" => {
+                        let role = p.get("role").and_then(Value::as_str).unwrap_or("");
+                        // Only real conversation turns — skip developer/system/instruction roles.
+                        if role != "user" && role != "assistant" {
+                            continue;
+                        }
+                        for mut b in p.get("content").map(extract_blocks).unwrap_or_default() {
+                            if role == "user" && b.kind == "text" {
+                                match clean_codex_user_text(&b.text) {
+                                    Some(t) => b.text = t,
+                                    None => continue,
+                                }
+                                out.push(("human", b));
+                            } else {
+                                out.push(("assistant", b));
+                            }
+                        }
+                    }
+                    "reasoning" => {
+                        let summary: Vec<&str> = p
+                            .get("summary")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|s| s.get("text").and_then(Value::as_str))
+                            .collect();
+                        let text = summary.join("\n\n");
+                        if !text.trim().is_empty() {
+                            out.push(("assistant", Block::text("thinking", text)));
+                        }
+                    }
+                    "function_call" => {
+                        let name = p.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let args = match p.get("arguments") {
+                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
+                            Some(v) => v.clone(),
+                            None => Value::Null,
+                        };
+                        let (tool, input) = codex_tool(name, args);
+                        out.push(("assistant", tool_use_block(&tool, &input, call_id)));
+                    }
+                    "custom_tool_call" => {
+                        let name = p.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let raw = p.get("input").and_then(Value::as_str).unwrap_or("").to_string();
+                        let (tool, input) = match name {
+                            "apply_patch" => ("Patch".to_string(), serde_json::json!({ "patch": raw })),
+                            "exec" => ("exec".to_string(), serde_json::json!({ "code": raw })),
+                            other => (other.to_string(), serde_json::json!({ "input": raw })),
+                        };
+                        out.push(("assistant", tool_use_block(&tool, &input, call_id)));
+                    }
+                    "local_shell_call" => {
+                        let args = p.get("action").cloned().unwrap_or(Value::Null);
+                        let (tool, input) = codex_tool("local_shell", args);
+                        out.push(("assistant", tool_use_block(&tool, &input, call_id)));
+                    }
+                    "web_search_call" => {
+                        let query = p.pointer("/action/query").and_then(Value::as_str).unwrap_or("");
+                        out.push((
+                            "assistant",
+                            tool_use_block("WebSearch", &serde_json::json!({ "query": query }), p.get("id").and_then(Value::as_str)),
+                        ));
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        let (text, failed) = codex_output(p.get("output"));
+                        out.push(("assistant", tool_result_block(&text, call_id, failed, Vec::new())));
+                    }
+                    _ => continue,
+                }
             }
-            if created_at.is_none() {
-                created_at = ts;
-            }
-            continue;
+            _ => continue,
         }
-
-        if ty != "response_item" {
-            continue;
-        }
-        let payload = match value.get("payload") {
-            Some(p) => p,
-            None => continue,
-        };
-        if payload.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
-        // Only real conversation turns — skip developer/system/instruction roles.
-        if role != "user" && role != "assistant" {
-            continue;
-        }
-        let blocks = payload.get("content").map(extract_blocks).unwrap_or_default();
-        if blocks.is_empty() {
+        if out.is_empty() {
             continue;
         }
         if created_at.is_none() {
@@ -634,31 +1355,12 @@ fn parse_codex_session(path: &Path) -> Option<NormalizedConversation> {
             updated_at = ts.clone();
         }
         let sid = session_id.clone().unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("codex")
-                .to_string()
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or("codex").to_string()
         });
-        for (kind, text) in blocks {
-            // Skip Codex's <environment_context>/<user_instructions> wrapper —
-            // a synthetic local-context user turn, not a human message.
-            if role == "user" && kind == "text" && is_synthetic_local_wrapper(&text) {
-                continue;
-            }
-            let sender = match kind.as_str() {
-                "tool_use" | "tool_result" | "thinking" => "assistant".to_string(),
-                _ if role == "user" => "human".to_string(),
-                _ => "assistant".to_string(),
-            };
-            let model = if sender == "assistant" { current_model.clone() } else { None };
-            messages.push(NormalizedMessage {
-                id: format!("{sid}_{}", messages.len()),
-                sender,
-                text,
-                created_at: ts.clone(),
-                kind,
-                model,
-            });
+        for (sender, block) in out {
+            let sender = if block.kind != "text" { "assistant" } else { sender };
+            let id = format!("{sid}_{}", messages.len());
+            messages.push(into_message(id, sender, block, &ts, current_model.clone()));
         }
     }
 
@@ -666,15 +1368,14 @@ fn parse_codex_session(path: &Path) -> Option<NormalizedConversation> {
         return None;
     }
 
-    let session_id = session_id.or_else(|| {
-        path.file_stem().and_then(|s| s.to_str()).map(String::from)
-    })?;
+    let session_id = session_id.or_else(|| path.file_stem().and_then(|s| s.to_str()).map(String::from))?;
 
     let first_user = messages
         .iter()
         .find(|m| m.sender == "human")
         .map(|m| m.text.as_str());
-    let title = build_title(cwd.as_deref(), first_user);
+    let named = codex_thread_names(path).and_then(|n| n.get(&session_id).cloned());
+    let title = build_title(cwd.as_deref(), named.as_deref().or(first_user));
 
     Some(NormalizedConversation {
         id: format!("codex:{session_id}"),
@@ -687,6 +1388,7 @@ fn parse_codex_session(path: &Path) -> Option<NormalizedConversation> {
         created_at,
         updated_at,
         messages,
+        usage,
     })
 }
 
@@ -823,23 +1525,22 @@ fn parse_pi_session(path: &Path) -> Option<NormalizedConversation> {
             .and_then(Value::as_str)
             .map(String::from);
 
-        let mut blocks: Vec<(String, String)> = Vec::new();
+        let mut blocks: Vec<Block> = Vec::new();
         for block in value.get("blocks").and_then(Value::as_array).into_iter().flatten() {
             let bty = block.get("type").and_then(Value::as_str).unwrap_or("");
             let text = block.get("text").and_then(Value::as_str).unwrap_or("");
             match bty {
-                "text" if !text.trim().is_empty() => blocks.push(("text".to_string(), text.to_string())),
-                "thinking" if !text.trim().is_empty() => {
-                    blocks.push(("thinking".to_string(), text.to_string()))
-                }
+                "text" if !text.trim().is_empty() => blocks.push(Block::text("text", text)),
+                "thinking" if !text.trim().is_empty() => blocks.push(Block::text("thinking", text)),
                 "tool_call" => {
-                    blocks.push(("tool_use".to_string(), format_tool_use(&pi_tool_as_tool_use(block))));
+                    let call = pi_tool_as_tool_use(block);
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    let call_id = block.get("id").or_else(|| block.get("toolCallId")).and_then(Value::as_str);
+                    blocks.push(tool_use_block(name, &call["input"], call_id));
                     let result = pi_tool_result_text(block);
                     if !result.trim().is_empty() {
-                        blocks.push((
-                            "tool_result".to_string(),
-                            format_tool_result(&serde_json::json!({ "content": result })),
-                        ));
+                        let failed = block.pointer("/result/isError").and_then(Value::as_bool).unwrap_or(false);
+                        blocks.push(tool_result_block(&result, call_id, failed, Vec::new()));
                     }
                 }
                 _ => {}
@@ -854,25 +1555,13 @@ fn parse_pi_session(path: &Path) -> Option<NormalizedConversation> {
         if ts.is_some() {
             updated_at = ts.clone();
         }
-        for (i, (kind, text)) in blocks.into_iter().enumerate() {
-            let sender = match kind.as_str() {
-                "tool_use" | "tool_result" | "thinking" => "assistant".to_string(),
-                _ if role == "user" => "human".to_string(),
-                _ => "assistant".to_string(),
-            };
+        for (i, block) in blocks.into_iter().enumerate() {
+            let sender = if block.kind == "text" && role == "user" { "human" } else { "assistant" };
             let msg_id = turn_id
                 .clone()
                 .map(|u| format!("{u}_{i}"))
                 .unwrap_or_else(|| format!("{session_id}_{}", messages.len()));
-            let model = if sender == "assistant" { turn_model.clone() } else { None };
-            messages.push(NormalizedMessage {
-                id: msg_id,
-                sender,
-                text,
-                created_at: ts.clone(),
-                kind,
-                model,
-            });
+            messages.push(into_message(msg_id, sender, block, &ts, turn_model.clone()));
         }
     }
 
@@ -894,6 +1583,7 @@ fn parse_pi_session(path: &Path) -> Option<NormalizedConversation> {
     let title = build_title(cwd.as_deref(), pi_title.as_deref().or(first_user));
 
     Some(NormalizedConversation {
+        usage: TokenUsage::default(),
         id: format!("pi:{session_id}"),
         platform: "pi".to_string(),
         title,
@@ -1015,7 +1705,7 @@ fn parse_deepseek_harness_session(path: &Path) -> Option<NormalizedConversation>
 
         let ts = dsh_time(&value);
         let seq = value.get("seq").and_then(Value::as_i64).unwrap_or(messages.len() as i64);
-        let mut blocks: Vec<(String, String)> = Vec::new();
+        let mut blocks: Vec<Block> = Vec::new();
         let sender: &str;
         match ty {
             "user/message" => {
@@ -1028,7 +1718,7 @@ fn parse_deepseek_harness_session(path: &Path) -> Option<NormalizedConversation>
                 }
                 let text = dsh_text_parts(data.and_then(|d| d.get("content")));
                 if !text.trim().is_empty() {
-                    blocks.push(("text".to_string(), text));
+                    blocks.push(Block::text("text", text));
                 }
                 sender = "human";
             }
@@ -1037,12 +1727,12 @@ fn parse_deepseek_harness_session(path: &Path) -> Option<NormalizedConversation>
                 for part in parts.into_iter().flatten() {
                     let text = part.get("text").and_then(Value::as_str).unwrap_or("");
                     match part.get("type").and_then(Value::as_str).unwrap_or("") {
-                        "text" if !text.trim().is_empty() => blocks.push(("text".to_string(), text.to_string())),
-                        "reasoning" if !text.trim().is_empty() => {
-                            blocks.push(("thinking".to_string(), text.to_string()))
-                        }
+                        "text" if !text.trim().is_empty() => blocks.push(Block::text("text", text)),
+                        "reasoning" if !text.trim().is_empty() => blocks.push(Block::text("thinking", text)),
                         "tool-call" => {
-                            blocks.push(("tool_use".to_string(), format_tool_use(&dsh_tool_as_tool_use(part))))
+                            let call = dsh_tool_as_tool_use(part);
+                            let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            blocks.push(tool_use_block(name, &call["input"], part.get("id").and_then(Value::as_str)));
                         }
                         _ => {}
                     }
@@ -1052,10 +1742,9 @@ fn parse_deepseek_harness_session(path: &Path) -> Option<NormalizedConversation>
             "tool/result" => {
                 let text = dsh_text_parts(data.and_then(|d| d.pointer("/message/content")));
                 if !text.trim().is_empty() {
-                    blocks.push((
-                        "tool_result".to_string(),
-                        format_tool_result(&serde_json::json!({ "content": text })),
-                    ));
+                    let call_id = data.and_then(|d| d.pointer("/message/toolCallId")).and_then(Value::as_str);
+                    let failed = data.and_then(|d| d.pointer("/message/isError")).and_then(Value::as_bool).unwrap_or(false);
+                    blocks.push(tool_result_block(&text, call_id, failed, Vec::new()));
                 }
                 sender = "assistant";
             }
@@ -1071,15 +1760,8 @@ fn parse_deepseek_harness_session(path: &Path) -> Option<NormalizedConversation>
             updated_at = ts.clone();
         }
         let sid = session_id.as_deref().unwrap_or("dsh");
-        for (i, (kind, text)) in blocks.into_iter().enumerate() {
-            messages.push(NormalizedMessage {
-                id: format!("{sid}_{seq}_{i}"),
-                sender: sender.to_string(),
-                text,
-                created_at: ts.clone(),
-                kind,
-                model: if sender == "assistant" { model.clone() } else { None },
-            });
+        for (i, block) in blocks.into_iter().enumerate() {
+            messages.push(into_message(format!("{sid}_{seq}_{i}"), sender, block, &ts, model.clone()));
         }
     }
 
@@ -1095,6 +1777,7 @@ fn parse_deepseek_harness_session(path: &Path) -> Option<NormalizedConversation>
     let title = build_title(cwd.as_deref(), dsh_title.as_deref().or(first_user));
 
     Some(NormalizedConversation {
+        usage: TokenUsage::default(),
         id: format!("dsh:{session_id}"),
         platform: "deepseek-harness".to_string(),
         title,
@@ -1422,3 +2105,266 @@ mod model_capture_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod structured_parse_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cf_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn meta(m: &NormalizedMessage) -> Value {
+        serde_json::from_str(m.meta.as_deref().unwrap_or("null")).unwrap()
+    }
+
+    #[test]
+    fn claude_subagent_and_journal_files_are_not_sessions() {
+        let dir = tmp("cc_side");
+        let sub = dir.join("sess").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let line = r##"{"type":"user","uuid":"u","message":{"content":"hi"}}"##;
+        for p in [sub.join("agent-abc.jsonl"), dir.join("journal.jsonl"), sub.join("x.jsonl")] {
+            std::fs::write(&p, line).unwrap();
+            assert!(parse_claude_code_session(&p).is_none(), "{p:?} must be skipped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_tool_calls_results_and_cli_events_keep_structure() {
+        let dir = tmp("cc_struct");
+        let path = dir.join("s1.jsonl");
+        let mut f = File::create(&path).unwrap();
+        let lines = [
+            r##"{"type":"user","cwd":"/tmp/proj","timestamp":"2026-01-01T00:00:00Z","uuid":"u1","message":{"content":"fix it<system-reminder>be careful</system-reminder>"}}"##,
+            r##"{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","uuid":"a1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":7},"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/tmp/proj/a.rs","old_string":"let a = 1;","new_string":"let a = 2;"}}]}}"##,
+            r##"{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","uuid":"a1b","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":7},"content":[{"type":"text","text":"done"}]}}"##,
+            r##"{"type":"user","timestamp":"2026-01-01T00:00:02Z","uuid":"u2","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":[{"type":"text","text":"denied"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}}"##,
+            r##"{"type":"user","timestamp":"2026-01-01T00:00:03Z","uuid":"u3","isSidechain":true,"message":{"content":"subagent prompt"}}"##,
+            r##"{"type":"user","timestamp":"2026-01-01T00:00:04Z","uuid":"u4","isCompactSummary":true,"message":{"content":"This session is being continued from a previous conversation. Summary: …"}}"##,
+            r##"{"type":"user","timestamp":"2026-01-01T00:00:05Z","uuid":"u5","message":{"content":"<command-name>/compact</command-name><command-message>compact</command-message><command-args>keep tests</command-args>"}}"##,
+            r##"{"type":"user","timestamp":"2026-01-01T00:00:06Z","uuid":"u6","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"##,
+            r##"{"type":"ai-title","aiTitle":"Fix the counter"}"##,
+        ];
+        for l in lines {
+            writeln!(f, "{l}").unwrap();
+        }
+        drop(f);
+
+        let conv = parse_claude_code_session(&path).unwrap();
+        let m = &conv.messages;
+        assert_eq!(m.len(), 7, "sidechain line dropped: {:?}", m.iter().map(|x| &x.text).collect::<Vec<_>>());
+        assert_eq!((m[0].sender.as_str(), m[0].text.as_str()), ("human", "fix it"));
+
+        assert_eq!(m[1].kind, "tool_use");
+        assert!(m[1].text.contains("-let a = 1;") && m[1].text.contains("+let a = 2;"), "{}", m[1].text);
+        let call = meta(&m[1]);
+        assert_eq!(call["tool"], "Edit");
+        assert_eq!(call["callId"], "t1");
+        assert_eq!(call["input"]["old_string"], "let a = 1;");
+
+        assert_eq!(m[3].kind, "tool_result");
+        assert!(m[3].text.contains("denied") && m[3].text.contains("data:image/png;base64,AAAA"));
+        assert_eq!(meta(&m[3]), serde_json::json!({"callId": "t1", "isError": true}));
+
+        assert_eq!(m[2].text, "done");
+        assert_eq!((m[4].sender.as_str(), meta(&m[4])["event"].as_str()), ("meta", Some("compact")));
+        assert_eq!((m[5].sender.as_str(), m[5].text.as_str()), ("meta", "/compact keep tests"));
+        assert_eq!(meta(&m[5])["event"], "command");
+        assert_eq!((m[6].sender.as_str(), meta(&m[6])["event"].as_str()), ("meta", Some("interrupted")));
+
+        assert_eq!(conv.title, "proj · Fix the counter");
+        assert_eq!(
+            conv.usage,
+            TokenUsage { input: 10, output: 5, cache_read: 100, cache_write: 7 },
+            "usage repeated across lines of one response counts once"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_slash_command_is_rendered_readably() {
+        assert_eq!(
+            slash_command("<command-name>/compact</command-name><command-message>compact</command-message><command-args>keep tests</command-args>").as_deref(),
+            Some("/compact keep tests")
+        );
+        assert_eq!(strip_tag_sections("a<system-reminder>x</system-reminder>b", "system-reminder"), "ab");
+    }
+
+    #[test]
+    fn codex_keeps_tool_calls_reasoning_and_usage_and_skips_injected_context() {
+        let dir = tmp("codex_struct");
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(dir.join("session_index.jsonl"), r##"{"id":"s1","thread_name":"Build the thing"}"##).unwrap();
+        let path = sessions.join("rollout-s1.jsonl");
+        let mut f = File::create(&path).unwrap();
+        let lines = [
+            r##"{"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":"s1","cwd":"/tmp/proj","source":"cli"}}"##,
+            r##"{"type":"response_item","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /tmp/proj\n..."}]}}"##,
+            r##"{"type":"response_item","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# Context from my IDE\n## My request for Codex:\nrun the build"}]}}"##,
+            r##"{"type":"response_item","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"**Planning**"}]}}"##,
+            r##"{"type":"response_item","timestamp":"2026-01-01T00:00:03Z","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo build\"}","call_id":"c1"}}"##,
+            r##"{"type":"response_item","timestamp":"2026-01-01T00:00:04Z","payload":{"type":"function_call_output","call_id":"c1","output":"Process exited with code 101\nOutput:\nerror"}}"##,
+            r##"{"type":"response_item","timestamp":"2026-01-01T00:00:05Z","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c2","input":"*** Begin Patch\n*** Update File: a.rs\n-x\n+y\n*** End Patch"}}"##,
+            r##"{"type":"event_msg","timestamp":"2026-01-01T00:00:06Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}}}"##,
+            r##"{"type":"event_msg","timestamp":"2026-01-01T00:00:07Z","payload":{"type":"turn_aborted","reason":"interrupted"}}"##,
+        ];
+        for l in lines {
+            writeln!(f, "{l}").unwrap();
+        }
+        drop(f);
+
+        let conv = parse_codex_session(&path).unwrap();
+        let kinds: Vec<(&str, &str)> = conv.messages.iter().map(|m| (m.sender.as_str(), m.kind.as_str())).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("human", "text"),
+                ("assistant", "thinking"),
+                ("assistant", "tool_use"),
+                ("assistant", "tool_result"),
+                ("assistant", "tool_use"),
+                ("meta", "text"),
+            ]
+        );
+        assert_eq!(conv.messages[0].text, "run the build");
+        assert_eq!(meta(&conv.messages[2])["tool"], "Bash");
+        assert_eq!(meta(&conv.messages[2])["input"]["command"], "cargo build");
+        assert_eq!(meta(&conv.messages[3]), serde_json::json!({"callId": "c1", "isError": true}));
+        assert_eq!(meta(&conv.messages[4])["tool"], "Patch");
+        assert_eq!(conv.usage, TokenUsage { input: 200, output: 50, cache_read: 800, cache_write: 0 });
+        assert_eq!(conv.title, "proj · Build the thing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_subagent_rollouts_are_not_sessions() {
+        let dir = tmp("codex_sub");
+        let path = dir.join("rollout-sub.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r##"{"type":"session_meta","payload":{"id":"k","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p"}}}}}"##,
+                "\n",
+                r##"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"task"}]}}"##
+            ),
+        )
+        .unwrap();
+        assert!(parse_codex_session(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Smoke test against the transcripts on this machine:
+    /// `cargo test real_data -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_data_smoke() {
+        for def in tool_defs() {
+            let Some(dir) = (def.dir)() else { continue };
+            let files = if def.multi.is_some() { Vec::new() } else { tool_files(&def, &dir) };
+            let (mut sessions, mut msgs, mut tools, mut results, mut errors, mut events) = (0, 0, 0, 0, 0, 0);
+            let mut tokens = 0i64;
+            let t = std::time::Instant::now();
+            let store: Vec<NormalizedConversation> = def.multi.map(|m| m(&dir)).unwrap_or_default();
+            let parsed = files.iter().filter_map(|f| (def.parse)(f));
+            for c in store.into_iter().chain(parsed) {
+                sessions += 1;
+                msgs += c.messages.len();
+                tokens += c.usage.input + c.usage.output + c.usage.cache_read;
+                for m in &c.messages {
+                    match m.kind.as_str() {
+                        "tool_use" => tools += 1,
+                        "tool_result" => results += 1,
+                        _ => {}
+                    }
+                    if m.meta.as_deref().is_some_and(|x| x.contains("\"isError\"")) {
+                        errors += 1;
+                    }
+                    if m.meta.as_deref().is_some_and(|x| x.contains("\"event\"")) {
+                        events += 1;
+                    }
+                }
+            }
+            println!(
+                "{}: files={} sessions={} msgs={} tool_use={} tool_result={} errors={} events={} tokens={} in {:?}",
+                def.tool, files.len(), sessions, msgs, tools, results, errors, events, tokens, t.elapsed()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn line(uuid: &str, text: &str) -> String {
+        format!(r#"{{"type":"user","cwd":"/tmp/p","timestamp":"2026-01-01T00:00:00Z","uuid":"{uuid}","message":{{"content":"{text}"}}}}"#)
+    }
+
+    #[test]
+    fn unchanged_files_are_skipped_subagents_pruned_and_deletions_remembered() {
+        let root = std::env::temp_dir().join(format!("cf_incr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("s1").join("subagents")).unwrap();
+        let session = proj.join("s1.jsonl");
+        let sub = proj.join("s1").join("subagents").join("agent-x.jsonl");
+        std::fs::write(&session, line("u1", "hello there")).unwrap();
+        std::fs::write(&sub, line("u2", "subagent task")).unwrap();
+
+        let db_path = root.join("t.db");
+        let db = Mutex::new(crate::db::open(&db_path).unwrap());
+        // What an older version left behind: the subagent as its own session.
+        db.lock().unwrap().execute(
+            "INSERT INTO conversations (id, platform, title, imported_at, source_path) VALUES ('cc:agent-x', 'claude-code', 'sub', 'x', ?1)",
+            [sub.to_string_lossy()],
+        ).unwrap();
+
+        let tools = vec!["claude-code".to_string()];
+        let overrides: HashMap<String, String> =
+            [("claude-code".to_string(), root.to_string_lossy().into_owned())].into();
+        let run = |manual: bool| import_agent_sessions(&db, &tools, &overrides, &uuid::Uuid::new_v4().to_string(), None, manual).unwrap();
+        let ids = || -> Vec<String> {
+            let c = db.lock().unwrap();
+            let mut st = c.prepare("SELECT id FROM conversations ORDER BY id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        };
+
+        let first = run(false);
+        assert_eq!((first.added, first.updated), (1, 0));
+        assert_eq!(ids(), vec!["cc:s1"], "subagent conversation pruned");
+
+        let second = run(false);
+        assert_eq!((second.added, second.updated, second.skipped), (0, 0, 2), "unchanged files (session + subagent) not re-read");
+
+        std::fs::write(&session, format!("{}\n{}", line("u1", "hello there"), line("u3", "more"))).unwrap();
+        let third = run(false);
+        assert_eq!(third.updated, 1, "a changed file is re-read");
+
+        {
+            let mut c = db.lock().unwrap();
+            let tx = c.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO excluded_conversations (id, excluded_at) VALUES ('cc:s1', 'now')",
+                [],
+            ).unwrap();
+            crate::commands::delete_conversation_rows(&tx, "cc:s1").unwrap();
+            tx.commit().unwrap();
+        }
+        run(false);
+        assert!(ids().is_empty(), "a deleted session stays deleted on sync");
+        let manual = run(true);
+        assert_eq!(manual.added, 1, "manual import brings it back");
+        assert_eq!(ids(), vec!["cc:s1"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+

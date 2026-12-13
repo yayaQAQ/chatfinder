@@ -1,5 +1,5 @@
 import { NavLink } from "react-router-dom";
-import { MessageSquareText, Star, UploadCloud, FileJson, Search, BrainCircuit, FolderSearch, History, Plug, FolderOpen } from "lucide-react";
+import { MessageSquareText, Star, UploadCloud, FileJson, Search, BrainCircuit, FolderSearch, History, Plug, FolderOpen, Archive } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
@@ -20,11 +20,12 @@ interface Props {
   onAgentScanClick: () => void;
   onImportHistoryClick: () => void;
   onMcpClick: () => void;
+  onRetentionClick: () => void;
   refreshKey: number;
   embedIndexed?: number;
 }
 
-export function Sidebar({ onImportClick, onSearchClick, onSettingsClick, onAgentScanClick, onImportHistoryClick, onMcpClick, refreshKey, embedIndexed = 0 }: Props) {
+export function Sidebar({ onImportClick, onSearchClick, onSettingsClick, onAgentScanClick, onImportHistoryClick, onMcpClick, onRetentionClick, refreshKey, embedIndexed = 0 }: Props) {
   const [count, setCount] = useState<number | null>(null);
   const { t, lang, setLang } = useI18n();
 
@@ -108,6 +109,10 @@ export function Sidebar({ onImportClick, onSearchClick, onSettingsClick, onAgent
         <button onClick={onMcpClick} title={t("mcpSettings.title")} className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors text-stone-600 hover:bg-stone-100 hover:text-stone-900`}>
           <Plug size={15} className="shrink-0" />
           <span className="min-w-0 flex-1 truncate text-left">{t("mcpSettings.title")}</span>
+        </button>
+        <button onClick={onRetentionClick} title={t("retentionSettings.title")} className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors text-stone-600 hover:bg-stone-100 hover:text-stone-900`}>
+          <Archive size={15} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate text-left">{t("retentionSettings.title")}</span>
         </button>
         <button onClick={onImportHistoryClick} title={t("sidebar.importHistory")} className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors text-stone-600 hover:bg-stone-100 hover:text-stone-900`}>
           <History size={15} className="shrink-0" />

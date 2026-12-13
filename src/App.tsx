@@ -9,6 +9,7 @@ import { ImportHistoryDialog } from "./components/ImportHistoryDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { EmbedSettings } from "./components/EmbedSettings";
 import { McpSettings } from "./components/McpSettings";
+import { RetentionSettings } from "./components/RetentionSettings";
 import { Conversations } from "./pages/Conversations";
 import { ConversationDetail } from "./pages/ConversationDetail";
 import { Favorites } from "./pages/Favorites";
@@ -70,6 +71,7 @@ function InnerApp() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
+  const [retentionOpen, setRetentionOpen] = useState(false);
   const [agentScanOpen, setAgentScanOpen] = useState(false);
   const [importHistoryOpen, setImportHistoryOpen] = useState(false);
   const [embedStats, setEmbedStats] = useState<EmbeddingStats | null>(null);
@@ -161,6 +163,7 @@ function InnerApp() {
         onSearchClick={() => setPaletteOpen(true)}
         onSettingsClick={() => setSettingsOpen(true)}
         onMcpClick={() => setMcpOpen(true)}
+        onRetentionClick={() => setRetentionOpen(true)}
         onAgentScanClick={() => setAgentScanOpen(true)}
         onImportHistoryClick={() => setImportHistoryOpen(true)}
         refreshKey={refreshKey}
@@ -213,6 +216,8 @@ function InnerApp() {
       )}
 
       {mcpOpen && <McpSettings onClose={() => setMcpOpen(false)} />}
+
+      {retentionOpen && <RetentionSettings onClose={() => setRetentionOpen(false)} />}
 
       {settingsOpen && (
         <EmbedSettings

@@ -1,4 +1,5 @@
 mod agent_scan;
+mod agents_more;
 mod autosync;
 mod commands;
 mod db;
@@ -7,6 +8,8 @@ mod import;
 mod keywords;
 mod mcp;
 mod models;
+mod retention;
+mod search;
 
 /// Thin re-exports used by integration tests to drive the import pipeline directly.
 pub mod test_support {
@@ -14,11 +17,43 @@ pub mod test_support {
     pub use crate::import::import_zip as import_for_test;
     pub use crate::mcp::dispatch_tool as mcp_tool_for_test;
     pub use crate::agent_scan::import_agent_sessions as scan_agents_for_test;
+    pub use crate::search::{backfill_step, pending as search_pending, TextQuery};
+    pub fn text_query(q: &str) -> Option<TextQuery> {
+        TextQuery::parse(q)
+    }
 }
 
 use db::DbState;
 use std::sync::Mutex;
 use tauri::Manager;
+
+/// Fills the search index after an upgrade, a few conversations per lock so
+/// the UI keeps responding; emits `search-index:progress` with what remains.
+fn spawn_index_backfill(app: tauri::AppHandle) {
+    use tauri::Emitter;
+    std::thread::spawn(move || loop {
+        let remaining = {
+            let state = app.state::<DbState>();
+            let Ok(mut conn) = state.0.lock() else { return };
+            match search::backfill_step(&mut conn, 20) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("search index backfill failed: {e}");
+                    return;
+                }
+            }
+        };
+        let _ = app.emit("search-index:progress", remaining);
+        if remaining == 0 {
+            // One more step drops the legacy table.
+            if let Ok(mut conn) = app.state::<DbState>().0.lock() {
+                let _ = search::backfill_step(&mut conn, 20);
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    });
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -56,7 +91,11 @@ pub fn run() {
                  )",
                 [],
             );
+            let needs_backfill = search::pending(&conn) > 0;
             app.manage(DbState(Mutex::new(conn)));
+            if needs_backfill {
+                spawn_index_backfill(app.handle().clone());
+            }
             app.manage(mcp::McpState::default());
             app.manage(autosync::AutoSyncState::default());
             // Comes back on its own if the user left the MCP server switched on.
@@ -70,6 +109,7 @@ pub fn run() {
             commands::import_zip_file,
             commands::list_conversations,
             commands::count_conversations,
+            commands::search_index_pending,
             commands::list_models,
             commands::get_conversation,
             commands::list_conversations_by_path,
@@ -97,6 +137,7 @@ pub fn run() {
             commands::scan_agent_sources,
             commands::import_agent_sessions,
             commands::launch_resume_terminal,
+            commands::resume_command,
             commands::terminal_env,
             commands::reveal_data_dir,
             commands::reveal_conversation_source,
@@ -111,6 +152,8 @@ pub fn run() {
             autosync::autosync_set_enabled,
             autosync::autosync_set_interval,
             autosync::autosync_run_now,
+            retention::retention_status,
+            retention::retention_set_claude_days,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

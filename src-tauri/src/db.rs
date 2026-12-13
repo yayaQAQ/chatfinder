@@ -50,12 +50,6 @@ pub fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_conversations_created ON conversations(created_at);
         CREATE INDEX IF NOT EXISTS idx_conversations_platform ON conversations(platform);
 
-        CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
-            ref_id UNINDEXED,
-            conversation_id UNINDEXED,
-            kind UNINDEXED,
-            text
-        );
 
         CREATE TABLE IF NOT EXISTS tags (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,6 +97,9 @@ pub fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
         ",
     )?;
 
+    conn.execute_batch(&format!("{};", crate::search::CREATE_INDEX_SQL))?;
+    crate::search::ensure_trigram_index(&conn)?;
+
     // Migrations for DBs created before a column existed:
     //  - `messages.kind`  — agent sessions used to drop tool_use/tool_result/thinking entirely.
     //  - `messages.model` / `conversations.models` — the model behind each turn.
@@ -134,6 +131,33 @@ pub fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
     //    users can hand the original transcript to another agent. Filled in for
     //    old rows the next time their source is scanned (see persist_conversations).
     add_column_if_missing(&conn, "conversations", "source_path", "TEXT NOT NULL DEFAULT ''")?;
+    //  - `messages.meta` — structured side data for agent-session messages
+    //    (tool name/input/call id, result error flag, CLI events) as JSON.
+    add_column_if_missing(&conn, "messages", "meta", "TEXT")?;
+    //  - token totals per session, as reported by the agent's own log.
+    for col in ["tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_write"] {
+        add_column_if_missing(&conn, "conversations", col, "INTEGER NOT NULL DEFAULT 0")?;
+    }
+    conn.execute_batch(
+        "
+        -- Fingerprint of every agent transcript last scanned, so an unchanged
+        -- file is skipped without being opened. `parser_version` lets a parser
+        -- fix force one full re-read.
+        CREATE TABLE IF NOT EXISTS source_files (
+            path TEXT PRIMARY KEY,
+            mtime_ms INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            parser_version INTEGER NOT NULL,
+            conversation_id TEXT
+        );
+        -- Agent sessions the user deleted from the archive. The transcript is
+        -- still on disk, so without this the next sync would bring it back.
+        CREATE TABLE IF NOT EXISTS excluded_conversations (
+            id TEXT PRIMARY KEY,
+            excluded_at TEXT NOT NULL
+        );
+        ",
+    )?;
 
     Ok(conn)
 }

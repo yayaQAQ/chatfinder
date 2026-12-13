@@ -5,6 +5,7 @@ import { api, type AutoSyncStatus, type AgentSource, type AgentDirOverrides, typ
 import { useToast } from "../lib/toast";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import { hostOs, type HostOs } from "../lib/platform";
+import { AGENT_PLATFORMS } from "../lib/platforms";
 
 // Every file picker hides dotfiles by default and each one reveals them
 // differently, so the hint has to match the dialog the user is looking at.
@@ -24,9 +25,14 @@ const toolIconColor: Record<string, string> = {
   codex: "bg-sky-100 text-sky-600",
   pi: "bg-violet-100 text-violet-600",
   "deepseek-harness": "bg-blue-100 text-blue-600",
+  opencode: "bg-zinc-200 text-zinc-700",
+  gemini: "bg-cyan-100 text-cyan-600",
+  copilot: "bg-slate-200 text-slate-700",
+  qoder: "bg-lime-100 text-lime-700",
+  antigravity: "bg-teal-100 text-teal-600",
 };
 
-const TOOL_IDS = ["claude-code", "codex", "pi", "deepseek-harness"];
+const TOOL_IDS: readonly string[] = AGENT_PLATFORMS;
 const settingKey = (tool: string) => `agent_dir:${tool}`;
 
 const TOOL_DEFAULT_DIRS: Record<string, string> = {
@@ -34,6 +40,11 @@ const TOOL_DEFAULT_DIRS: Record<string, string> = {
   "codex": "~/.codex/sessions",
   "pi": "~/.pi-desktop/sessions",
   "deepseek-harness": "~/.dsh/sessions",
+  "opencode": "~/.local/share/opencode",
+  "gemini": "~/.gemini/tmp",
+  "copilot": "~/.copilot/session-state",
+  "qoder": "~/.qoder/projects",
+  "antigravity": "~/.gemini/antigravity-cli/brain",
 };
 
 export function AgentScanDialog({ onClose, onImported }: Props) {
