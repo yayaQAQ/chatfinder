@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import type { PluggableList } from "unified";
@@ -11,15 +11,11 @@ import { rehypeHighlightQuery } from "../lib/highlightPlugin";
 import { useI18n, formatDateTime } from "../lib/i18n";
 import { modelLabel } from "../lib/models";
 import { useNearViewport } from "../lib/nearViewport";
+import { useDismiss } from "../lib/useDismiss";
 
 function ImageLightbox({ src, onClose }: { src: string; onClose: () => void }) {
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
+  // Escape only; a click anywhere — image included — closes it.
+  useDismiss(onClose);
 
   return createPortal(
     <div

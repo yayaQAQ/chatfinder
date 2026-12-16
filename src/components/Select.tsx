@@ -42,7 +42,11 @@ export function Select({ value, onChange, options, className = "" }: Props) {
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
-      setOpen(false);
+      // Closing the menu uses up the key; the dialog around it stays open.
+      if (open) {
+        e.preventDefault();
+        setOpen(false);
+      }
       return;
     }
     if (!open) {

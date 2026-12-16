@@ -59,3 +59,39 @@ fn upgrade_a_copy_of_the_real_archive() {
     println!("subagent sessions left: {agent_left}, messages with meta: {with_meta}, tokens recorded: {tokens}");
     println!("db size: {} MB", std::fs::metadata(&path).unwrap().len() / 1_000_000);
 }
+
+/// Times what the "scan agent sessions" dialog does, phase by phase:
+/// `CF_DB_COPY=… cargo test --release --test real_db_upgrade dialog -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn dialog_scan_timing() {
+    let Ok(path) = std::env::var("CF_DB_COPY") else { return };
+    let db = std::sync::Mutex::new(open_for_test(&std::path::PathBuf::from(path)).unwrap());
+
+    let t = Instant::now();
+    let state = load_scan_state_for_test(&db.lock().unwrap()).ok();
+    let sources = scan_sources_for_test(&Default::default(), state.as_ref());
+    println!("scan_agent_sources: {:?}", t.elapsed());
+    for s in &sources {
+        println!("  {:<18} sessions={:<5} messages={}", s.tool, s.session_count, s.message_count);
+    }
+
+    for run in 1..=2 {
+        let start = Instant::now();
+        let last = std::cell::RefCell::new((String::new(), Instant::now()));
+        let cb = |phase: &str, cur: usize, total: usize| {
+            let mut l = last.borrow_mut();
+            if l.0 != phase {
+                if !l.0.is_empty() {
+                    println!("    phase {:<8} {:?}", l.0, l.1.elapsed());
+                }
+                *l = (phase.to_string(), Instant::now());
+            }
+            let _ = (cur, total);
+        };
+        let s = scan_agents_for_test(&db, &[], &Default::default(), &uuid::Uuid::new_v4().to_string(), Some(&cb), true).unwrap();
+        let l = last.borrow();
+        println!("    phase {:<8} {:?}", l.0, l.1.elapsed());
+        println!("manual import #{run}: {:?} added {} updated {} skipped {}", start.elapsed(), s.added, s.updated, s.skipped);
+    }
+}

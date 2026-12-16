@@ -1,5 +1,5 @@
-import { useEffect } from "react";
 import { AlertTriangle } from "lucide-react";
+import { useDismiss } from "../lib/useDismiss";
 
 export function ConfirmDialog({
   title,
@@ -20,16 +20,12 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  useEffect(() => {
-    const fn = (e: KeyboardEvent) => { if (e.key === "Escape") onCancel(); };
-    window.addEventListener("keydown", fn);
-    return () => window.removeEventListener("keydown", fn);
-  }, [onCancel]);
+  const dismiss = useDismiss(onCancel, !busy);
 
   return (
     <div
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30 backdrop-blur-sm"
-      onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}
+      {...dismiss}
     >
       <div className="w-[380px] rounded-2xl bg-white p-5 shadow-2xl">
         <div className="mb-3 flex items-center gap-2.5">

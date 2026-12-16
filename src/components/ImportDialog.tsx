@@ -5,6 +5,7 @@ import { api, type ImportSummary, type ImportProgress as Progress } from "../lib
 import { useToast } from "../lib/toast";
 import { useI18n } from "../lib/i18n";
 import { platformLabel } from "../lib/platforms";
+import { useDismiss } from "../lib/useDismiss";
 
 interface Props {
   onClose: () => void;
@@ -14,6 +15,8 @@ interface Props {
 
 export function ImportDialog({ onClose, onImported, preloadedPath }: Props) {
   const [busy, setBusy]         = useState(false);
+  // No closing mid-import — the close button is hidden then too.
+  const dismiss = useDismiss(onClose, !busy);
   const [summary, setSummary]   = useState<ImportSummary | null>(null);
   const [fileName, setFileName] = useState<string | null>(
     preloadedPath ? preloadedPath.split(/[\\/]/).pop() ?? null : null,
@@ -63,7 +66,7 @@ export function ImportDialog({ onClose, onImported, preloadedPath }: Props) {
   const platformLabelText = platformLabel(summary?.platform ?? "", lang);
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div className="w-[480px] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200">
 
         {/* Header */}

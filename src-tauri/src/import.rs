@@ -637,11 +637,8 @@ pub(crate) fn persist_conversations(
             [],
         )
         .map_err(|e| e.to_string())?;
-        tx.execute(
-            "DELETE FROM search_index WHERE conversation_id IN (SELECT id FROM stale_conversations)",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
+        crate::search::delete_docs(tx, "conversation_id IN (SELECT id FROM stale_conversations)", [])
+            .map_err(|e| e.to_string())?;
         tx.execute_batch("DELETE FROM stale_conversations;")
             .map_err(|e| e.to_string())?;
     }
@@ -671,7 +668,7 @@ pub(crate) fn persist_conversations(
         )
         .map_err(|e| e.to_string())?;
     let mut fts_stmt = tx
-        .prepare("INSERT INTO search_index (ref_id, conversation_id, kind, text) VALUES (?1, ?2, ?3, ?4)")
+        .prepare(crate::search::INSERT_DOC_SQL)
         .map_err(|e| e.to_string())?;
 
     let total = pending.len();

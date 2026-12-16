@@ -142,10 +142,11 @@ pub fn list_conversations(
         let fts_query = tq.param();
         let where_text = tq.where_sql(1);
         let order_text = tq.order_sql();
+        let table = tq.table();
         let model_sql = model_clause("c.models", 7);
         let sql = format!(
             "SELECT c.id, c.platform, c.title, c.summary, c.url, c.created_at, c.updated_at, c.message_count, c.models, c.cwd, c.source_path, c.tokens_in, c.tokens_out, c.tokens_cache_read, c.tokens_cache_write
-             FROM search_index si
+             FROM {table} si
              JOIN conversations c ON c.id = si.conversation_id
              WHERE {where_text}
                AND (?2 = '' OR c.platform = ?2)
@@ -207,6 +208,20 @@ pub fn count_conversations(state: State<DbState>) -> Result<i64, String> {
 /// Every model seen across imported conversations, most used first — feeds
 /// the model filter in the UI. Counted per conversation (not per message) so
 /// a long session doesn't outweigh many short ones.
+/// Platforms that actually have conversations, with how many — the platform
+/// filter only offers these.
+#[tauri::command]
+pub fn list_platforms(state: State<DbState>) -> Result<Vec<(String, i64)>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT platform, COUNT(*) FROM conversations GROUP BY platform")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn list_models(state: State<DbState>) -> Result<Vec<ModelRow>, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
@@ -340,11 +355,12 @@ pub fn search_conversations_by_path(
         .prepare(&format!(
             "SELECT si.ref_id, si.conversation_id, si.kind, {},
                     c.title, c.platform, c.updated_at, c.created_at
-             FROM search_index si
+             FROM {} si
              JOIN conversations c ON c.id = si.conversation_id
              WHERE {} AND c.cwd = ?2 AND c.cwd != ''
              ORDER BY {} LIMIT 400",
             tq.snippet_sql(12),
+            tq.table(),
             tq.where_sql(1),
             tq.order_sql()
         ))
@@ -382,7 +398,7 @@ fn delete_conversation_dependents(tx: &rusqlite::Transaction, conversation_id: &
         params![conversation_id],
     )
     .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM search_index WHERE conversation_id = ?1", params![conversation_id])
+    crate::search::delete_docs(tx, "conversation_id = ?1", params![conversation_id])
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -402,7 +418,7 @@ fn delete_batch_dependents(tx: &rusqlite::Transaction, batch_id: &str) -> Result
     )
     .map_err(|e| e.to_string())?;
     tx.execute(
-        "DELETE FROM search_index WHERE conversation_id IN (
+        "DELETE FROM search_docs WHERE conversation_id IN (
              SELECT id FROM conversations WHERE import_batch_id = ?1)",
         params![batch_id],
     )
@@ -575,6 +591,7 @@ pub fn search_all(
     let snippet_sql = tq.snippet_sql(12);
     let where_text = tq.where_sql(1);
     let order_text = tq.order_sql();
+    let table = tq.table();
     // LEFT JOIN messages: si.ref_id is a message id for kind='message' hits and a
     // conversation id for kind='title' hits, so title hits get sender=NULL and are
     // naturally excluded whenever a role filter is active (a title isn't "user
@@ -583,7 +600,7 @@ pub fn search_all(
     let sql = format!(
         "SELECT si.ref_id, si.conversation_id, si.kind, {snippet_sql},
                 c.title, c.platform, c.updated_at, c.created_at
-         FROM search_index si
+         FROM {table} si
          JOIN conversations c ON c.id = si.conversation_id
          LEFT JOIN messages m ON m.id = si.ref_id
          WHERE {where_text}
@@ -1904,12 +1921,22 @@ fn launch_linux(preferred: &str, command: &str, cwd: Option<&str>) -> Result<(),
 // each holds. Runs off-thread since it touches the filesystem.
 #[tauri::command]
 pub async fn scan_agent_sources(
+    app: tauri::AppHandle,
     overrides: Option<std::collections::HashMap<String, String>>,
 ) -> Result<Vec<AgentSource>, String> {
     let overrides = overrides.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || agent_scan::scan_agent_sources(&overrides))
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        // Counts for files unchanged since the last import come from the
+        // archive; only new or modified transcripts are parsed.
+        let state = {
+            let db = app.state::<DbState>();
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            agent_scan::load_scan_state(&conn).ok()
+        };
+        Ok::<_, String>(agent_scan::scan_agent_sources(&overrides, state.as_ref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // Parse the selected tools' sessions and persist them into the conversation
@@ -2029,11 +2056,11 @@ mod path_search_tests {
             INSERT INTO messages (id, conversation_id, sender, text, seq)
                 VALUES ('m3', 'cc:2', 'assistant', 'database migration for the other project', 0);
 
-            INSERT INTO search_index (ref_id, conversation_id, kind, text)
+            INSERT INTO search_docs (ref_id, conversation_id, kind, text)
                 VALUES ('m1', 'cc:1', 'message', 'running the database migration now');
-            INSERT INTO search_index (ref_id, conversation_id, kind, text)
+            INSERT INTO search_docs (ref_id, conversation_id, kind, text)
                 VALUES ('m2', 'codex:1', 'message', 'database migration finished');
-            INSERT INTO search_index (ref_id, conversation_id, kind, text)
+            INSERT INTO search_docs (ref_id, conversation_id, kind, text)
                 VALUES ('m3', 'cc:2', 'message', 'database migration for the other project');
             ",
         )
@@ -2086,7 +2113,7 @@ mod delete_tests {
                 VALUES ('msg-1', 'conv-1', 'human', 'hello', 0);
             INSERT INTO favorites (id, conversation_id, message_id, selected_text, created_at)
                 VALUES ('fav-1', 'conv-1', 'msg-1', 'hello', '2026-01-01T00:00:00Z');
-            INSERT INTO search_index (ref_id, conversation_id, kind, text)
+            INSERT INTO search_docs (ref_id, conversation_id, kind, text)
                 VALUES ('msg-1', 'conv-1', 'message', 'hello');
             INSERT INTO embeddings (message_id, model, vec) VALUES ('msg-1', 'test-model', x'00');
             ",
@@ -2148,7 +2175,7 @@ mod delete_tests {
                 VALUES ('conv-9', 'claude', 'Other batch', '2026-01-01T00:00:00Z', 'batch-2');
             INSERT INTO messages (id, conversation_id, sender, text, seq)
                 VALUES ('msg-9', 'conv-9', 'human', 'keep me', 0);
-            INSERT INTO search_index (ref_id, conversation_id, kind, text)
+            INSERT INTO search_docs (ref_id, conversation_id, kind, text)
                 VALUES ('msg-9', 'conv-9', 'message', 'keep me');
             INSERT INTO embeddings (message_id, model, vec) VALUES ('msg-9', 'test-model', x'01');
             ",
@@ -2185,7 +2212,7 @@ mod delete_tests {
                 VALUES ('conv-2', 'claude-code', 'Other', '2026-01-01T00:00:00Z', 'batch-1');
             INSERT INTO messages (id, conversation_id, sender, text, seq)
                 VALUES ('msg-2', 'conv-2', 'human', 'untouched', 0);
-            INSERT INTO search_index (ref_id, conversation_id, kind, text)
+            INSERT INTO search_docs (ref_id, conversation_id, kind, text)
                 VALUES ('msg-2', 'conv-2', 'message', 'untouched');
             ",
         )

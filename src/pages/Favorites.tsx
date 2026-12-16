@@ -10,6 +10,7 @@ import { api, type FavoriteRow, type TagRow } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { markdownUrlTransform } from "../lib/markdown";
 import { useI18n, formatRelativeDate } from "../lib/i18n";
+import { useDismiss } from "../lib/useDismiss";
 
 // ── Detail Modal ──────────────────────────────────────────────────────────────
 
@@ -32,17 +33,12 @@ function FavoriteModal({
 
   const goToConv = () => { onClose(); navigate(convUrl); };
 
-  // Close on Escape
-  useEffect(() => {
-    const fn = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", fn);
-    return () => window.removeEventListener("keydown", fn);
-  }, [onClose]);
+  const dismiss = useDismiss(onClose);
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4 backdrop-blur-sm"
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      {...dismiss}
     >
       <div className="flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200"
            style={{ maxHeight: "85vh" }}>

@@ -5,6 +5,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { useToast } from "../lib/toast";
 import { useI18n, formatLongDate } from "../lib/i18n";
 import { platformLabel } from "../lib/platforms";
+import { useDismiss } from "../lib/useDismiss";
 
 function sourceLabel(sourceFile: string, agentScanLabel: string): string {
   if (sourceFile === "local-agent-scan") return agentScanLabel;
@@ -13,6 +14,7 @@ function sourceLabel(sourceFile: string, agentScanLabel: string): string {
 }
 
 export function ImportHistoryDialog({ onClose, onDeleted }: { onClose: () => void; onDeleted: () => void }) {
+  const dismiss = useDismiss(onClose);
   const [loading, setLoading] = useState(true);
   const [batches, setBatches] = useState<ImportBatchRow[]>([]);
   const [pendingDelete, setPendingDelete] = useState<ImportBatchRow | null>(null);
@@ -44,7 +46,7 @@ export function ImportHistoryDialog({ onClose, onDeleted }: { onClose: () => voi
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div
         className="flex max-h-[80vh] w-[520px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200"
         onClick={(e) => e.stopPropagation()}

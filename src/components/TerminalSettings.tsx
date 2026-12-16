@@ -4,6 +4,7 @@ import { Select } from "./Select";
 import { api, type TerminalOption } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { useI18n } from "../lib/i18n";
+import { useDismiss } from "../lib/useDismiss";
 
 interface Props {
   onClose: () => void;
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export function TerminalSettings({ onClose, onSaved }: Props) {
+  const dismiss = useDismiss(onClose);
   const [terminal, setTerminal] = useState("");
   const [termOptions, setTermOptions] = useState<TerminalOption[]>([]);
   const [proxy, setProxy] = useState("");
@@ -63,7 +65,7 @@ export function TerminalSettings({ onClose, onSaved }: Props) {
   const labelCls = "mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-stone-600";
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div className="w-[520px] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-stone-100 px-6 py-4">

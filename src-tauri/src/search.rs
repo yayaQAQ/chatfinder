@@ -10,13 +10,52 @@
 use rusqlite::{params, Connection};
 use std::borrow::Cow;
 
-pub const CREATE_INDEX_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
+/// The indexed text lives in `search_docs`, an ordinary table with a B-tree
+/// on `conversation_id`; `search_index` is an FTS5 index over it kept in step
+/// by triggers. Writers only ever touch `search_docs`.
+///
+/// An FTS5 table can't index a column for equality, so with the text stored
+/// in the FTS table itself, "delete this conversation's rows" scanned the
+/// whole index — seconds per re-imported conversation on a large archive,
+/// under the database lock. Through `search_docs` it is an index lookup, and
+/// removing a row from the FTS index costs only that row's own trigrams.
+pub const CREATE_INDEX_SQL: &str = "
+CREATE TABLE IF NOT EXISTS search_docs (
+    id INTEGER PRIMARY KEY,
+    ref_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_docs_conv ON search_docs(conversation_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
     ref_id UNINDEXED,
     conversation_id UNINDEXED,
     kind UNINDEXED,
     text,
+    content='search_docs',
+    content_rowid='id',
     tokenize='trigram'
-)";
+);
+CREATE TRIGGER IF NOT EXISTS search_docs_ai AFTER INSERT ON search_docs BEGIN
+    INSERT INTO search_index (rowid, ref_id, conversation_id, kind, text)
+    VALUES (new.id, new.ref_id, new.conversation_id, new.kind, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS search_docs_ad AFTER DELETE ON search_docs BEGIN
+    INSERT INTO search_index (search_index, rowid, ref_id, conversation_id, kind, text)
+    VALUES ('delete', old.id, old.ref_id, old.conversation_id, old.kind, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS search_docs_au AFTER UPDATE ON search_docs BEGIN
+    INSERT INTO search_index (search_index, rowid, ref_id, conversation_id, kind, text)
+    VALUES ('delete', old.id, old.ref_id, old.conversation_id, old.kind, old.text);
+    INSERT INTO search_index (rowid, ref_id, conversation_id, kind, text)
+    VALUES (new.id, new.ref_id, new.conversation_id, new.kind, new.text);
+END;
+";
+
+/// Statement every writer uses to add a row to the index.
+pub const INSERT_DOC_SQL: &str =
+    "INSERT INTO search_docs (ref_id, conversation_id, kind, text) VALUES (?1, ?2, ?3, ?4)";
 
 /// Longest stretch of a tool call / tool result that is indexed. These are
 /// file bodies and command output — searchable enough from their first few
@@ -105,7 +144,17 @@ impl TextQuery {
         matches!(self, TextQuery::Match(_))
     }
 
-    /// `WHERE` fragment against `search_index si`, bound to parameter `?n`.
+    /// Table to select from as `si`: the FTS index for a MATCH, the plain
+    /// text table for a substring scan (scanning it directly is several
+    /// times faster than scanning through the FTS table's content lookups).
+    pub fn table(&self) -> &'static str {
+        match self {
+            TextQuery::Match(_) => "search_index",
+            TextQuery::Like { .. } => "search_docs",
+        }
+    }
+
+    /// `WHERE` fragment against `{table} si`, bound to parameter `?n`.
     pub fn where_sql(&self, n: usize) -> String {
         match self {
             TextQuery::Match(_) => format!("si.text MATCH ?{n}"),
@@ -176,28 +225,46 @@ pub fn escape_like(s: &str) -> String {
 
 // ─── Migration from the old unicode61 index ─────────────────────────────────
 
-/// Called from `db::open`. A database whose index predates trigram gets a
-/// fresh, empty trigram index and every conversation queued in
-/// `fts_backfill`; [`backfill_step`] fills it in the background in small
-/// batches, so opening the app doesn't wait the minute a large archive takes.
-pub fn ensure_trigram_index(conn: &Connection) -> rusqlite::Result<()> {
+/// Called from `db::open`. A database whose index predates the current
+/// layout (the original unicode61 table, or the first trigram table that held
+/// its own text) keeps it aside as `search_index_legacy` and gets the new,
+/// empty one with every conversation queued in `fts_backfill`;
+/// [`backfill_step`] fills it in the background in small batches, so opening
+/// the app doesn't wait the minute a large archive takes. The legacy table is
+/// dropped once that's done.
+pub fn ensure_index(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS fts_backfill (conversation_id TEXT PRIMARY KEY);")?;
-    let sql: String = conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE name = 'search_index'",
-        [],
-        |r| r.get(0),
-    )?;
-    if sql.contains("trigram") {
+    let sql: Option<String> = conn
+        .query_row("SELECT sql FROM sqlite_master WHERE name = 'search_index'", [], |r| r.get(0))
+        .ok();
+    if sql.as_deref().is_some_and(|s| s.contains("content='search_docs'")) {
         return Ok(());
     }
-    conn.execute_batch(&format!(
-        "BEGIN;
-         DROP TABLE IF EXISTS search_index_legacy;
-         ALTER TABLE search_index RENAME TO search_index_legacy;
-         {CREATE_INDEX_SQL};
+    let legacy_exists: bool = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE name = 'search_index_legacy'", [], |_| Ok(()))
+        .is_ok();
+    let mut batch = String::from("BEGIN;\n");
+    if sql.is_some() {
+        // An interrupted earlier migration leaves a legacy table behind; the
+        // current one is the newer of the two.
+        if legacy_exists {
+            batch.push_str("DROP TABLE search_index_legacy;\n");
+        }
+        batch.push_str("ALTER TABLE search_index RENAME TO search_index_legacy;\n");
+    }
+    batch.push_str(&format!(
+        "DROP TABLE IF EXISTS search_docs;
+         {CREATE_INDEX_SQL}
          INSERT OR IGNORE INTO fts_backfill (conversation_id) SELECT id FROM conversations;
          COMMIT;"
-    ))
+    ));
+    conn.execute_batch(&batch)
+}
+
+/// Remove every indexed row of the conversations listed in `where_sql`
+/// (a condition on `conversation_id`).
+pub fn delete_docs(conn: &Connection, where_sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize> {
+    conn.execute(&format!("DELETE FROM search_docs WHERE {where_sql}"), params)
 }
 
 /// Writers call this after indexing a conversation themselves, so the
@@ -210,11 +277,11 @@ pub fn mark_indexed(conn: &Connection, conversation_id: &str) -> rusqlite::Resul
 /// Messages indexed per backfill step: each step holds the database lock,
 /// so it's bounded by work rather than by conversation count — one
 /// conversation can have ten thousand messages.
-const BACKFILL_MESSAGE_BUDGET: i64 = 1_500;
+const BACKFILL_MESSAGE_BUDGET: i64 = 800;
 
 /// Index up to `batch` queued conversations, stopping early once about
 /// `BACKFILL_MESSAGE_BUDGET` messages are done. Returns how many are still
-/// queued; once that reaches 0 the old index is dropped.
+/// queued.
 pub fn backfill_step(conn: &mut Connection, batch: i64) -> rusqlite::Result<i64> {
     let tx = conn.transaction()?;
     let ids: Vec<String> = {
@@ -235,15 +302,16 @@ pub fn backfill_step(conn: &mut Connection, batch: i64) -> rusqlite::Result<i64>
         }
         out
     };
+    // The old index goes first, not last: its pages then go back on the
+    // free list and the new index reuses them, instead of the file growing by
+    // the size of both.
+    tx.execute_batch("DROP TABLE IF EXISTS search_index_legacy;")?;
     if ids.is_empty() {
-        tx.execute_batch("DROP TABLE IF EXISTS search_index_legacy;")?;
         tx.commit()?;
         return Ok(0);
     }
     {
-        let mut ins = tx.prepare(
-            "INSERT INTO search_index (ref_id, conversation_id, kind, text) VALUES (?1, ?2, ?3, ?4)",
-        )?;
+        let mut ins = tx.prepare(INSERT_DOC_SQL)?;
         let mut conv = tx.prepare("SELECT title, summary FROM conversations WHERE id = ?1")?;
         let mut msgs = tx.prepare("SELECT id, kind, text FROM messages WHERE conversation_id = ?1")?;
         let mut done = tx.prepare("DELETE FROM fts_backfill WHERE conversation_id = ?1")?;
@@ -302,7 +370,7 @@ mod tests {
              INSERT INTO messages VALUES ('m1', 'c1', 'text', '我们先做重构方案再说');",
         )
         .unwrap();
-        ensure_trigram_index(&conn).unwrap();
+        ensure_index(&conn).unwrap();
         assert_eq!(pending(&conn), 1);
         assert_eq!(backfill_step(&mut conn, 10).unwrap(), 0);
         assert_eq!(backfill_step(&mut conn, 10).unwrap(), 0, "second step drops the legacy table");

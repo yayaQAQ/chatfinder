@@ -6,6 +6,7 @@ import { api } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { useI18n } from "../lib/i18n";
 import { markdownUrlTransform } from "../lib/markdown";
+import { useDismiss } from "../lib/useDismiss";
 
 export function FavoriteModal({
   conversationId,
@@ -23,6 +24,7 @@ export function FavoriteModal({
   const [tagsInput, setTagsInput] = useState("");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
+  const dismiss = useDismiss(onClose);
   const { push } = useToast();
   const { t } = useI18n();
 
@@ -49,7 +51,7 @@ export function FavoriteModal({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div className="w-[440px] rounded-2xl bg-white p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="mb-3 flex items-center justify-between">
           <h2 className="flex items-center gap-2 text-base font-semibold text-stone-800">

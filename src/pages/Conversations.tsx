@@ -110,9 +110,18 @@ export function Conversations({
   // Models present in the library, for the filter's options. Refreshed with
   // the data (an import can introduce a model that wasn't there before).
   const [models, setModels] = useState<ModelRow[]>([]);
+  // Same for platforms: only those with conversations get a pill — a pill
+  // for a tool you never imported from would always filter to nothing.
+  const [platformCounts, setPlatformCounts] = useState<Map<string, number> | null>(null);
   useEffect(() => {
     api.listModels().then(setModels).catch(() => setModels([]));
+    api.listPlatforms().then((rows) => setPlatformCounts(new Map(rows))).catch(() => setPlatformCounts(null));
   }, [refreshKey]);
+  // Fixed order; until the counts arrive (or if they fail) every platform shows.
+  const platformOptions = (["claude", "chatgpt", "deepseek", ...AGENT_PLATFORMS] as string[]).filter(
+    // The active filter stays visible (e.g. from a link) so it can be cleared.
+    (p) => !platformCounts || (platformCounts.get(p) ?? 0) > 0 || p === platform,
+  );
 
   // ── Browse mode (no query): paginated conversation card grid ──
   const [items, setItems]           = useState<ConversationSummary[]>([]);
@@ -351,9 +360,10 @@ export function Conversations({
 
           {/* Quick platform pills — always visible so search + filter compose in one motion */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {(["", "claude", "chatgpt", "deepseek", ...AGENT_PLATFORMS] as const).map((p) => (
+            {["", ...platformOptions].map((p) => (
               <button
                 key={p}
+                title={p && platformCounts?.has(p) ? t("conversations.platformCount", { n: platformCounts.get(p)!.toLocaleString() }) : undefined}
                 onClick={() => setPlatform(platform === p ? "" : p)}
                 className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
                   platform === p

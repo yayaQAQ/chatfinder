@@ -36,15 +36,15 @@ fn fixture_db(name: &str) -> rusqlite::Connection {
         INSERT INTO messages (id, conversation_id, sender, text, seq, kind)
           VALUES ('m6', 'web:1', 'assistant', '重构方案已经确定，先做数据库迁移', 0, 'text');
 
-        INSERT INTO search_index (ref_id, conversation_id, kind, text)
+        INSERT INTO search_docs (ref_id, conversation_id, kind, text)
           VALUES ('m1', 'cc:1', 'message', 'how do I run the database migration');
-        INSERT INTO search_index (ref_id, conversation_id, kind, text)
+        INSERT INTO search_docs (ref_id, conversation_id, kind, text)
           VALUES ('m2', 'cc:1', 'message', 'run the migration with cargo');
-        INSERT INTO search_index (ref_id, conversation_id, kind, text)
+        INSERT INTO search_docs (ref_id, conversation_id, kind, text)
           VALUES ('m4', 'codex:1', 'message', 'migration touched the app folder');
-        INSERT INTO search_index (ref_id, conversation_id, kind, text)
+        INSERT INTO search_docs (ref_id, conversation_id, kind, text)
           VALUES ('m5', 'cc:2', 'message', 'migration in a different project');
-        INSERT INTO search_index (ref_id, conversation_id, kind, text)
+        INSERT INTO search_docs (ref_id, conversation_id, kind, text)
           VALUES ('m6', 'web:1', 'message', '重构方案已经确定，先做数据库迁移');
         "#,
     )
@@ -166,7 +166,7 @@ fn a_whole_word_match_wins_over_a_prefix_match() {
            VALUES ('noise:1', 'chatgpt', 'Noise', 1, '2026-01-01T00:00:00Z', '2026-06-01T00:00:00Z');
          INSERT INTO messages (id, conversation_id, sender, text, seq, kind)
            VALUES ('m9', 'noise:1', 'assistant', 'cargotown cargotastic', 0, 'text');
-         INSERT INTO search_index (ref_id, conversation_id, kind, text)
+         INSERT INTO search_docs (ref_id, conversation_id, kind, text)
            VALUES ('m9', 'noise:1', 'message', 'cargotown cargotastic');",
     )
     .unwrap();

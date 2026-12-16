@@ -16,6 +16,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { useI18n, type TranslationKey } from "../lib/i18n";
+import { useDismiss } from "../lib/useDismiss";
 
 type FieldRole = "input" | "output" | "meta" | "search" | "hidden";
 
@@ -205,9 +206,10 @@ function FieldConfigPanel({
 }) {
   const { t } = useI18n();
   const roles: FieldRole[] = ["input", "output", "meta", "search", "hidden"];
+  const dismiss = useDismiss(onClose);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div className="w-[600px] max-h-[80vh] flex flex-col rounded-2xl bg-white shadow-2xl">
         <div className="flex items-center justify-between border-b border-stone-200 px-6 py-4">
           <div>

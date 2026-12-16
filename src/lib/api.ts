@@ -249,6 +249,8 @@ export const api = {
   /** Conversations still queued for the search index rebuild after an upgrade. */
   searchIndexPending: () => invoke<number>("search_index_pending"),
   listModels: () => invoke<ModelRow[]>("list_models"),
+  /** [platform, conversation count] for every platform with at least one conversation. */
+  listPlatforms: () => invoke<[string, number][]>("list_platforms"),
   getConversation: (id: string) =>
     invoke<[ConversationSummary, MessageRow[]]>("get_conversation", { id }),
   listConversationsByPath: (path: string) =>

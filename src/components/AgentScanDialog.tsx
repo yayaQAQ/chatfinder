@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { X, FolderSearch, FolderOpen, CheckCircle2, Bot, Loader2, RefreshCw, Clock } from "lucide-react";
+import { X, FolderSearch, FolderOpen, CheckCircle2, Bot, Loader2, RefreshCw, Clock, ChevronDown, ChevronRight } from "lucide-react";
 import { api, type AutoSyncStatus, type AgentSource, type AgentDirOverrides, type ImportSummary, type ImportProgress as Progress } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { useI18n, type TranslationKey } from "../lib/i18n";
+import { useDismiss } from "../lib/useDismiss";
 import { hostOs, type HostOs } from "../lib/platform";
 import { AGENT_PLATFORMS } from "../lib/platforms";
 
@@ -49,6 +50,10 @@ const TOOL_DEFAULT_DIRS: Record<string, string> = {
 
 export function AgentScanDialog({ onClose, onImported }: Props) {
   const [scanning, setScanning] = useState(true);
+  // Agents with nothing on disk are folded away — with nine supported tools
+  // most users have only a few, and listing every empty one at full size
+  // pushed the dialog past the window.
+  const [missingOpen, setMissingOpen] = useState(false);
   const [sources, setSources] = useState<AgentSource[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
@@ -58,6 +63,9 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
   const [autoSync, setAutoSync] = useState<AutoSyncStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [pickingTool, setPickingTool] = useState<string | null>(null);
+  // Closable from the backdrop or Escape, except mid-import (the close button
+  // is hidden then too) or while the folder picker is up.
+  const dismiss = useDismiss(onClose, !busy && !pickingTool);
   const { push } = useToast();
   const { t } = useI18n();
 
@@ -170,18 +178,34 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
       ? Math.round((progress!.current / progress!.total) * 100)
       : null;
 
+  const missingCount = sources.filter((s) => s.session_count === 0).length;
+
+  const MissingToggle = () => (
+    <button
+      onClick={() => setMissingOpen((v) => !v)}
+      className="mb-1.5 mt-1 flex w-full items-center gap-1 text-[11px] font-medium text-stone-400 hover:text-stone-600"
+    >
+      {missingOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+      {t("agentScanDialog.notDetected", { n: missingCount })}
+    </button>
+  );
+  const showFooter = !scanning && !summary && !busy;
+
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm">
-      <div className="w-[480px] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200">
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm"
+      {...dismiss}
+    >
+      <div className="flex max-h-[88vh] w-[480px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-stone-100 px-6 py-4">
+        <div className="flex shrink-0 items-center justify-between border-b border-stone-100 px-6 py-4">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-100 text-violet-600">
               <FolderSearch size={17} />
             </div>
             <div>
               <h2 className="font-semibold text-stone-800">{t("agentScanDialog.title")}</h2>
-              <p className="text-xs text-stone-400">Claude Code · Codex · Pi Desktop · DeepSeek Harness</p>
+              <p className="text-xs text-stone-400">Claude Code · Codex · Gemini CLI · OpenCode · …</p>
             </div>
           </div>
           {!busy && (
@@ -194,7 +218,7 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
           )}
         </div>
 
-        <div className="px-6 py-5">
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
           {/* ── Scanning ── */}
           {scanning && (
             <div className="flex flex-col items-center gap-3 py-10 text-stone-500">
@@ -219,30 +243,34 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
                 </button>
               </div>
               <div className="space-y-2">
-                {sources.map((s) => {
+                {[...sources.filter((s) => s.session_count > 0), ...(missingOpen ? sources.filter((s) => s.session_count === 0) : [])].map((s, idx, list) => {
                   const on = selected.has(s.tool);
                   const hasSessions = s.session_count > 0;
                   const hasOverride = Boolean(overrides[s.tool]);
+                  const firstMissing = !hasSessions && (idx === 0 || list[idx - 1].session_count > 0);
 
                   if (!hasSessions) {
                     return (
+                      <div key={s.tool}>
+                        {firstMissing && <MissingToggle />}
                       <div
-                        key={s.tool}
-                        className="flex w-full items-center gap-3 rounded-xl border border-dashed border-stone-200 bg-stone-50 px-3 py-3"
+                        className="flex w-full items-center gap-2.5 rounded-lg border border-dashed border-stone-200 bg-stone-50 px-2.5 py-1.5"
                       >
                         <div
-                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
                             toolIconColor[s.tool] ?? "bg-stone-100 text-stone-500"
                           }`}
                         >
-                          <Bot size={18} />
+                          <Bot size={13} />
                         </div>
                         <div className="min-w-0 flex-1">
-                          <p className="font-medium text-stone-800">{s.label}</p>
-                          <p className="truncate text-[11px] text-stone-400">
-                            {s.accessible ? t("agentScanDialog.dirEmpty") : t("agentScanDialog.dirNotAccessible")}
+                          <p className="truncate text-[13px] font-medium text-stone-700">
+                            {s.label}
+                            <span className="ml-1.5 text-[11px] font-normal text-stone-400">
+                              {s.accessible ? t("agentScanDialog.dirEmpty") : t("agentScanDialog.dirNotAccessible")}
+                            </span>
                           </p>
-                          <p className="truncate font-mono text-[10px] text-stone-300">
+                          <p className="truncate font-mono text-[10px] text-stone-300" title={hasOverride ? undefined : t(HIDDEN_FOLDER_HINT[hostOs])}>
                             {TOOL_DEFAULT_DIRS[s.tool] ?? s.dir}
                           </p>
                         </div>
@@ -260,7 +288,7 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
                             <button
                               onClick={() => pickFolder(s)}
                               disabled={pickingTool === s.tool}
-                              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-100 disabled:opacity-50"
+                              className="flex shrink-0 items-center gap-1 rounded-md border border-stone-200 bg-white px-2 py-1 text-[11px] font-medium text-stone-600 hover:bg-stone-100 disabled:opacity-50"
                             >
                               {pickingTool === s.tool ? (
                                 <Loader2 size={12} className="animate-spin" />
@@ -270,10 +298,8 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
                               {t("agentScanDialog.chooseFolder")}
                             </button>
                           </div>
-                          {!hasOverride && (
-                            <p className="text-[10px] text-stone-300">{t(HIDDEN_FOLDER_HINT[hostOs])}</p>
-                          )}
                         </div>
+                      </div>
                       </div>
                     );
                   }
@@ -282,7 +308,7 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
                     <button
                       key={s.tool}
                       onClick={() => toggle(s.tool)}
-                      className={`flex w-full items-center gap-3 rounded-xl border px-3 py-3 text-left transition-colors ${
+                      className={`flex w-full items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors ${
                         on
                           ? "border-violet-300 bg-violet-50"
                           : "border-stone-200 bg-white hover:bg-stone-50"
@@ -344,18 +370,9 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
                     </button>
                   );
                 })}
+                {!missingOpen && sources.some((s) => s.session_count === 0) && <MissingToggle />}
               </div>
 
-              <button
-                disabled={selected.size === 0}
-                onClick={runImport}
-                className="mt-4 w-full rounded-xl bg-gradient-to-r from-violet-500 to-fuchsia-500 py-2.5 text-sm font-medium text-white shadow-sm transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                {totalSessions > 0 ? t("agentScanDialog.indexImportWithCount", { n: totalSessions.toLocaleString() }) : t("agentScanDialog.indexImport")}
-              </button>
-              <p className="mt-2 text-center text-[11px] text-stone-400">
-                {t("agentScanDialog.readOnlyHint")}
-              </p>
             </>
           )}
 
@@ -509,6 +526,22 @@ export function AgentScanDialog({ onClose, onImported }: Props) {
             </div>
           )}
         </div>
+
+        {/* Kept outside the scrolling body so it's always reachable. */}
+        {showFooter && (
+          <div className="shrink-0 border-t border-stone-100 px-6 py-4">
+            <button
+              disabled={selected.size === 0}
+              onClick={runImport}
+              className="w-full rounded-xl bg-gradient-to-r from-violet-500 to-fuchsia-500 py-2.5 text-sm font-medium text-white shadow-sm transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {totalSessions > 0 ? t("agentScanDialog.indexImportWithCount", { n: totalSessions.toLocaleString() }) : t("agentScanDialog.indexImport")}
+            </button>
+            <p className="mt-2 text-center text-[11px] text-stone-400">
+              {t("agentScanDialog.readOnlyHint")}
+            </p>
+          </div>
+        )}
       </div>
     </div>
   );

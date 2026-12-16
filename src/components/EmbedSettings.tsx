@@ -5,6 +5,7 @@ import { api, type EmbeddingStats } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import { APP_STORE_BUILD } from "../lib/brand";
+import { useDismiss } from "../lib/useDismiss";
 
 interface Props {
   onClose: () => void;
@@ -23,6 +24,7 @@ const PRESETS: { labelKey?: TranslationKey; label?: string; url: string; model: 
 ];
 
 export function EmbedSettings({ onClose, onStatsChange }: Props) {
+  const dismiss = useDismiss(onClose);
   const { t } = useI18n();
   const [apiUrl, setApiUrl] = useState("http://127.0.0.1:11434");
   const [model, setModel] = useState("nomic-embed-text");
@@ -120,7 +122,7 @@ export function EmbedSettings({ onClose, onStatsChange }: Props) {
   const coverage = total > 0 ? Math.round((indexed / total) * 100) : 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div className="w-[520px] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-stone-100 px-6 py-4">

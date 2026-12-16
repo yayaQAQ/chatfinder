@@ -159,8 +159,13 @@ fn tool_files(def: &ToolDef, dir: &Path) -> Vec<PathBuf> {
 /// override) and report what each holds. Always returns one entry per known
 /// tool — including ones that are empty, missing, or unreadable — so the UI
 /// can offer a manual folder picker for exactly the tools that need it.
-pub fn scan_agent_sources(overrides: &HashMap<String, String>) -> Vec<AgentSource> {
+/// Unchanged files are counted from the archive (`state`, from the last
+/// scan) instead of being parsed again; the rest are parsed on every core.
+pub fn scan_agent_sources(overrides: &HashMap<String, String>, state: Option<&ScanState>) -> Vec<AgentSource> {
     let mut sources = Vec::new();
+    let mut jobs: Vec<(fn(&Path) -> Option<NormalizedConversation>, PathBuf)> = Vec::new();
+    // Index into `sources` for each job.
+    let mut job_source: Vec<usize> = Vec::new();
     for def in tool_defs() {
         let dir = resolve_dir(&def, overrides);
         let accessible = dir.as_deref().map(is_readable_dir).unwrap_or(false);
@@ -175,14 +180,24 @@ pub fn scan_agent_sources(overrides: &HashMap<String, String>) -> Vec<AgentSourc
                 }
             }
         } else if accessible {
-            let files = tool_files(&def, dir.as_deref().unwrap());
-            for path in &files {
-                if let Some(conv) = (def.parse)(path) {
-                    if conv.messages.is_empty() {
-                        continue;
+            for path in tool_files(&def, dir.as_deref().unwrap()) {
+                let known = state.and_then(|st| {
+                    let (mtime, size) = fingerprint(&path)?;
+                    match st.unchanged(&path.to_string_lossy(), mtime, size)? {
+                        None => Some(None),
+                        Some(id) => st.existing.get(id).map(|n| Some(*n)),
                     }
-                    session_count += 1;
-                    message_count += conv.messages.len();
+                });
+                match known {
+                    Some(None) => {}
+                    Some(Some(n)) => {
+                        session_count += 1;
+                        message_count += n as usize;
+                    }
+                    None => {
+                        jobs.push((def.parse, path));
+                        job_source.push(sources.len());
+                    }
                 }
             }
         }
@@ -195,6 +210,13 @@ pub fn scan_agent_sources(overrides: &HashMap<String, String>) -> Vec<AgentSourc
             message_count,
             accessible,
         });
+    }
+    for (i, conv) in parse_parallel(&jobs, None).into_iter().enumerate() {
+        if let Some(c) = conv {
+            let src = &mut sources[job_source[i]];
+            src.session_count += 1;
+            src.message_count += c.messages.len();
+        }
     }
     sources
 }
@@ -235,14 +257,70 @@ fn fingerprint(path: &Path) -> Option<(i64, i64)> {
     Some((mtime, meta.len() as i64))
 }
 
-struct ScanState {
+pub struct ScanState {
     /// path → (mtime_ms, size, parser_version, conversation_id)
     files: HashMap<String, (i64, i64, i64, Option<String>)>,
-    existing: std::collections::HashSet<String>,
+    /// conversation id → message count, for every conversation in the archive.
+    existing: HashMap<String, i64>,
     excluded: std::collections::HashSet<String>,
 }
 
-fn load_scan_state(conn: &Connection) -> Result<ScanState, String> {
+impl ScanState {
+    /// The file's conversation as of the last scan, when the file hasn't
+    /// changed since: `Some(None)` = it held no session, `Some(Some(id))` = it
+    /// is still archived (or deliberately deleted). `None` = must be read.
+    fn unchanged(&self, key: &str, mtime: i64, size: i64) -> Option<Option<&str>> {
+        let (m, s, v, conv_id) = self.files.get(key)?;
+        if *m != mtime || *s != size || *v != PARSER_VERSION {
+            return None;
+        }
+        match conv_id {
+            None => Some(None),
+            Some(id) if self.existing.contains_key(id) || self.excluded.contains(id) => Some(Some(id.as_str())),
+            Some(_) => None,
+        }
+    }
+}
+
+/// Parse `files` on every core. `on_progress` is called from this thread
+/// while the workers run.
+fn parse_parallel(
+    jobs: &[(fn(&Path) -> Option<NormalizedConversation>, PathBuf)],
+    on_progress: Option<ProgressFn>,
+) -> Vec<Option<NormalizedConversation>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<NormalizedConversation>>> = Mutex::new((0..jobs.len()).map(|_| None).collect());
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(jobs.len().max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((parse, path)) = jobs.get(i) else { break };
+                let conv = parse(path).filter(|c| !c.messages.is_empty());
+                if let Ok(mut r) = results.lock() {
+                    r[i] = conv;
+                }
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        if let Some(cb) = on_progress {
+            loop {
+                let d = done.load(Ordering::Relaxed);
+                cb("parse", d, jobs.len());
+                if d >= jobs.len() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        }
+    });
+    results.into_inner().unwrap_or_default()
+}
+
+pub fn load_scan_state(conn: &Connection) -> Result<ScanState, String> {
     let e = |e: rusqlite::Error| e.to_string();
     let mut files = HashMap::new();
     let mut stmt = conn
@@ -257,11 +335,13 @@ fn load_scan_state(conn: &Connection) -> Result<ScanState, String> {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(e)?;
         rows.collect::<Result<_, _>>().map_err(e)
     };
-    Ok(ScanState {
-        files,
-        existing: ids("SELECT id FROM conversations")?,
-        excluded: ids("SELECT id FROM excluded_conversations")?,
-    })
+    let mut existing = HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, message_count FROM conversations").map_err(e)?;
+    let mut rows = stmt.query([]).map_err(e)?;
+    while let Some(r) = rows.next().map_err(e)? {
+        existing.insert(r.get(0).map_err(e)?, r.get(1).map_err(e)?);
+    }
+    Ok(ScanState { files, existing, excluded: ids("SELECT id FROM excluded_conversations")? })
 }
 
 /// Parse + persist sessions for the requested tools. `tools` is a list of
@@ -274,9 +354,10 @@ fn load_scan_state(conn: &Connection) -> Result<ScanState, String> {
 /// happens without the database lock, so the UI stays usable during a scan;
 /// the lock is held only to read fingerprints and to write the results.
 ///
-/// `manual` is an explicit import from the scan dialog: it re-reads every
-/// file and brings back sessions the user had deleted from the archive.
-/// Automatic sync leaves those deleted.
+/// `manual` is an explicit import from the scan dialog: it also brings back
+/// sessions the user had deleted from the archive (re-reading their files).
+/// Automatic sync leaves those deleted. Files that need reading are parsed
+/// on every core.
 pub fn import_agent_sessions(
     db: &std::sync::Mutex<Connection>,
     tools: &[String],
@@ -291,8 +372,10 @@ pub fn import_agent_sessions(
         load_scan_state(&conn)?
     };
 
-    // (path, mtime, size, parsed conversation)
-    let mut parsed: Vec<(String, i64, i64, Option<NormalizedConversation>)> = Vec::new();
+    // (path, mtime, size, id of the conversation it parsed to)
+    let mut parsed: Vec<(String, i64, i64, Option<String>)> = Vec::new();
+    let mut jobs: Vec<(fn(&Path) -> Option<NormalizedConversation>, PathBuf)> = Vec::new();
+    let mut job_meta: Vec<(String, i64, i64, &'static str)> = Vec::new();
     let mut unchanged = 0i64;
     let mut tools_used: Vec<&str> = Vec::new();
     // Sessions from multi-session stores: no per-file bookkeeping.
@@ -315,40 +398,37 @@ pub fn import_agent_sessions(
             whole_store.extend(convs);
             continue;
         }
-        let files = tool_files(&def, &dir);
-        let mut found = false;
-        for (idx, path) in files.iter().enumerate() {
-            if let Some(cb) = on_progress {
-                if idx % 10 == 0 || idx + 1 == files.len() {
-                    cb("parse", idx + 1, files.len());
-                }
-            }
-            let Some((mtime, size)) = fingerprint(path) else { continue };
+        for path in tool_files(&def, &dir) {
+            let Some((mtime, size)) = fingerprint(&path) else { continue };
             let key = path.to_string_lossy().into_owned();
-            if !manual {
-                if let Some((m, s, v, conv_id)) = state.files.get(&key) {
-                    let still_there = conv_id.as_ref().is_none_or(|id| state.existing.contains(id) || state.excluded.contains(id));
-                    if *m == mtime && *s == size && *v == PARSER_VERSION && still_there {
-                        unchanged += 1;
-                        continue;
-                    }
+            match state.unchanged(&key, mtime, size) {
+                // A manual import is how a deleted session comes back, so
+                // those are read again; everything else unchanged is skipped.
+                Some(Some(id)) if manual && state.excluded.contains(id) => {}
+                Some(_) => {
+                    unchanged += 1;
+                    continue;
                 }
+                None => {}
             }
-            let conv = (def.parse)(path).filter(|c| !c.messages.is_empty());
-            found |= conv.is_some();
-            parsed.push((key, mtime, size, conv));
-        }
-        if found {
-            tools_used.push(def.tool);
+            jobs.push((def.parse, path));
+            job_meta.push((key, mtime, size, def.tool));
         }
     }
 
-    let conversations: Vec<NormalizedConversation> = parsed
-        .iter()
-        .filter_map(|(_, _, _, c)| c.clone())
-        .chain(whole_store)
-        .filter(|c| manual || !state.excluded.contains(&c.id))
-        .collect();
+    let results = parse_parallel(&jobs, on_progress);
+    let mut conversations: Vec<NormalizedConversation> = Vec::new();
+    for ((key, mtime, size, tool), conv) in job_meta.into_iter().zip(results) {
+        if conv.is_some() && !tools_used.contains(&tool) {
+            tools_used.push(tool);
+        }
+        parsed.push((key, mtime, size, conv.as_ref().map(|c| c.id.clone())));
+        if let Some(c) = conv {
+            conversations.push(c);
+        }
+    }
+    conversations.extend(whole_store);
+    conversations.retain(|c| manual || !state.excluded.contains(&c.id));
     let total = conversations.len() as i64 + unchanged;
     let now = chrono::Utc::now().to_rfc3339();
 
@@ -424,8 +504,7 @@ pub fn import_agent_sessions(
                     crate::commands::delete_conversation_rows(&tx, &id)?;
                 }
             }
-            let conv_id = conv.as_ref().map(|c| c.id.clone());
-            upsert.execute(rusqlite::params![path, mtime, size, PARSER_VERSION, conv_id]).map_err(e)?;
+            upsert.execute(rusqlite::params![path, mtime, size, PARSER_VERSION, conv]).map_err(e)?;
         }
     }
 
@@ -434,12 +513,16 @@ pub fn import_agent_sessions(
     } else {
         "agent".to_string()
     };
-    tx.execute(
-        "INSERT INTO import_batches (id, source_file, platform, imported_at, added_count, updated_count, skipped_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        rusqlite::params![batch_id, "local-agent-scan", platform, now, added, updated, skipped + unchanged],
-    )
-    .map_err(|e| e.to_string())?;
+    // Only scans that changed something go into the import history; autosync
+    // runs every few minutes and most of its runs find nothing new.
+    if added + updated > 0 {
+        tx.execute(
+            "INSERT INTO import_batches (id, source_file, platform, imported_at, added_count, updated_count, skipped_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![batch_id, "local-agent-scan", platform, now, added, updated, skipped + unchanged],
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     tx.commit().map_err(|e| e.to_string())?;
 

@@ -97,8 +97,17 @@ pub fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
         ",
     )?;
 
-    conn.execute_batch(&format!("{};", crate::search::CREATE_INDEX_SQL))?;
-    crate::search::ensure_trigram_index(&conn)?;
+    crate::search::ensure_index(&conn)?;
+    // The import history counts, per batch, how many conversations still
+    // belong to it; without an index that was a full scan of `conversations`
+    // for every batch row.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_conversations_batch ON conversations(import_batch_id);
+         -- Agent scans that imported nothing used to leave a row each (one per
+         -- autosync tick); they carry no information and can't be undone.
+         DELETE FROM import_batches
+          WHERE source_file = 'local-agent-scan' AND added_count = 0 AND updated_count = 0;",
+    )?;
 
     // Migrations for DBs created before a column existed:
     //  - `messages.kind`  — agent sessions used to drop tool_use/tool_result/thinking entirely.

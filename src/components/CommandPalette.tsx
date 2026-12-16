@@ -6,6 +6,7 @@ import { FtsSnippet, QuerySnippet } from "../lib/highlight";
 import { getRecentSearches, addRecentSearch, removeRecentSearch } from "../lib/searchHistory";
 import { useI18n, formatCompactRelativeDate } from "../lib/i18n";
 import { platformLabel } from "../lib/platforms";
+import { useDismiss } from "../lib/useDismiss";
 
 interface Props {
   onClose: () => void;
@@ -34,6 +35,7 @@ type Item =
   | { kind: "fav"; data: FavoriteRow };
 
 export function CommandPalette({ onClose, embedIndexed = 0 }: Props) {
+  const dismiss = useDismiss(onClose);
   const { t, lang } = useI18n();
   const [query, setQuery] = useState("");
   const [recent, setRecent] = useState<ConversationSummary[]>([]);
@@ -145,7 +147,6 @@ export function CommandPalette({ onClose, embedIndexed = 0 }: Props) {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { onClose(); return; }
       if (e.key === "ArrowDown") { e.preventDefault(); setActive((a) => Math.min(a + 1, items.length - 1)); }
       if (e.key === "ArrowUp")   { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
       if (e.key === "Enter" && items[active]) open(items[active]);
@@ -162,7 +163,7 @@ export function CommandPalette({ onClose, embedIndexed = 0 }: Props) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 pt-[15vh] backdrop-blur-sm"
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      {...dismiss}
     >
       <div className="w-[600px] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200 animate-palette-in">
         {/* Input */}

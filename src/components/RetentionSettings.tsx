@@ -5,6 +5,7 @@ import { api, type AgentRetention } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { useI18n } from "../lib/i18n";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { useDismiss } from "../lib/useDismiss";
 
 interface Props {
   onClose: () => void;
@@ -13,6 +14,7 @@ interface Props {
 const PRESETS = [30, 90, 365, 365 * 3, 3650];
 
 export function RetentionSettings({ onClose }: Props) {
+  const dismiss = useDismiss(onClose);
   const { t } = useI18n();
   const { push } = useToast();
   const [agents, setAgents] = useState<AgentRetention[]>([]);
@@ -93,7 +95,7 @@ export function RetentionSettings({ onClose }: Props) {
   const missing = claude && !claude.readable;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div className="w-[560px] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-stone-100 px-6 py-4">

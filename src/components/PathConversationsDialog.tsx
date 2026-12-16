@@ -5,6 +5,7 @@ import { api, type ConversationSummary, type SearchHit } from "../lib/api";
 import { FtsSnippet } from "../lib/highlight";
 import { useI18n, formatRelativeDate } from "../lib/i18n";
 import { platformLabel, PLATFORM_GRADIENT } from "../lib/platforms";
+import { useDismiss } from "../lib/useDismiss";
 
 const platformColor = PLATFORM_GRADIENT;
 
@@ -23,6 +24,7 @@ export function PathConversationsDialog({
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<SearchHit[]>([]);
   const navigate = useNavigate();
+  const dismiss = useDismiss(onClose);
   const { t, lang } = useI18n();
 
   useEffect(() => {
@@ -47,7 +49,7 @@ export function PathConversationsDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div
         className="flex max-h-[80vh] w-[520px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200"
         onClick={(e) => e.stopPropagation()}

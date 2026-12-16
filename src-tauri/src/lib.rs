@@ -17,6 +17,7 @@ pub mod test_support {
     pub use crate::import::import_zip as import_for_test;
     pub use crate::mcp::dispatch_tool as mcp_tool_for_test;
     pub use crate::agent_scan::import_agent_sessions as scan_agents_for_test;
+    pub use crate::agent_scan::{load_scan_state as load_scan_state_for_test, scan_agent_sources as scan_sources_for_test};
     pub use crate::search::{backfill_step, pending as search_pending, TextQuery};
     pub fn text_query(q: &str) -> Option<TextQuery> {
         TextQuery::parse(q)
@@ -111,6 +112,7 @@ pub fn run() {
             commands::count_conversations,
             commands::search_index_pending,
             commands::list_models,
+            commands::list_platforms,
             commands::get_conversation,
             commands::list_conversations_by_path,
             commands::search_conversations_by_path,

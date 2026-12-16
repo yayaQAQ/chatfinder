@@ -3,6 +3,7 @@ import { X, Plug, Copy, Check, RefreshCw, ShieldCheck, Ban, Activity, Timer, Inf
 import { api, type McpStatus, type McpActivityEntry, type McpSetupSnippet } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { useI18n } from "../lib/i18n";
+import { useDismiss } from "../lib/useDismiss";
 
 interface Props {
   onClose: () => void;
@@ -29,6 +30,7 @@ function maskToken(token: string) {
 }
 
 export function McpSettings({ onClose }: Props) {
+  const dismiss = useDismiss(onClose);
   const { t } = useI18n();
   const { push } = useToast();
   const [status, setStatus] = useState<McpStatus | null>(null);
@@ -109,7 +111,7 @@ export function McpSettings({ onClose }: Props) {
   const portMoved = status.running && status.port !== status.configured_port;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm" {...dismiss}>
       <div className="flex max-h-[86vh] w-[560px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-stone-200">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-stone-100 px-6 py-4">
