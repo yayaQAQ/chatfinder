@@ -26,6 +26,13 @@ use tauri::{AppHandle, Manager, State};
 const SUPPORTED_PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_NAME: &str = "chatfinder";
 
+/// The web-chat exports the archive holds, as named to MCP clients. The App
+/// Store build relabels ChatGPT, like the UI does (build.rs, src/lib/brand.ts).
+#[cfg(not(app_store))]
+const WEB_EXPORTS: &str = "Claude, ChatGPT, DeepSeek";
+#[cfg(app_store)]
+const WEB_EXPORTS: &str = "Claude, AI chat, DeepSeek";
+
 /// A body larger than this is refused before allocating it. Tool arguments are
 /// small; anything near this is either a bug or someone probing the port.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -553,9 +560,9 @@ fn tool_overview(conn: &Connection, args: &Value) -> Result<Value, String> {
             "ancestors": pick(Rel::Ancestor),
             "descendants": pick(Rel::Descendant),
             "hint": format!(
-                "{} conversation(s) have no working directory at all (web exports from ChatGPT/Claude/DeepSeek). \
+                "{} conversation(s) have no working directory at all (web exports from {}). \
                  They can still be about this project — search them with \"{}\" as a keyword and cwd omitted.",
-                without_dir, basename
+                without_dir, WEB_EXPORTS, basename
             ),
         })
     });
@@ -1349,15 +1356,15 @@ fn handle_message(app: &AppHandle, msg: &Value) -> Option<Value> {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "This is the local ChatFinder archive of the user's own AI conversations \
-(Claude, ChatGPT, DeepSeek exports plus local Claude Code, Codex, Pi Desktop and DeepSeek Harness sessions). Call `overview` first, \
+                    "instructions": format!("This is the local ChatFinder archive of the user's own AI conversations \
+({WEB_EXPORTS} exports plus local Claude Code, Codex, Pi Desktop and DeepSeek Harness sessions). Call `overview` first, \
 passing your current working directory as `cwd` — agent sessions are indexed by the directory they ran in, \
 so that is how you find prior work on the project at hand. Note that web chats have no directory: after \
 scoping by cwd, also search the whole library using the project name as a keyword. When you already know a \
 Claude Code or Codex session's uuid — the one the CLI prints — you do not have to search for it: pass it to \
 `get_conversation` to read that session from inside this one, or to `find_session` first to see what it is \
 and how to resume it. Everything here is a snapshot taken by the last scan, never a live mirror — check each result's `snapshot.imported_at` before \
-treating it as complete.",
+treating it as complete."),
                 }),
             ))
         }
